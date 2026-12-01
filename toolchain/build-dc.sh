@@ -16,10 +16,28 @@ if [ ! -d "$KOS" ]; then
     git clone --depth 1 https://github.com/KallistiOS/KallistiOS.git "$KOS"
 fi
 
+# Without texinfo installed, newlib's manuals (libgloss/doc) stop the build: a makeinfo that
+# writes empty .info files stands in for it (only the compiler and libraries matter here)
+if ! command -v makeinfo >/dev/null 2>&1; then
+    mkdir -p "$DC/hostbin"
+    cat > "$DC/hostbin/makeinfo" <<'EOF'
+#!/bin/sh
+# Stub: empty manuals (see toolchain/build-dc.sh)
+case "$1" in --version) echo "makeinfo (GNU texinfo) 7.1"; exit 0 ;; esac
+while [ $# -gt 0 ]; do
+    case "$1" in -o) shift; : > "$1" ;; esac
+    shift
+done
+exit 0
+EOF
+    chmod +x "$DC/hostbin/makeinfo"
+    export PATH="$DC/hostbin:$PATH"
+fi
+
 # 1. The compiler, into toolchain/dc/sh-elf (not /opt)
 cd "$KOS/utils/kos-chain"
 sed -e "s|^toolchain_path=.*|toolchain_path=$DC/sh-elf|" \
-    -e "s|^makejobs=.*|makejobs=-j$JOBS|" \
+    -e "s|^makejobs=.*|makejobs=$JOBS|" \
     -e "s|^#force_downloader=.*|force_downloader=curl|" \
     Makefile.dreamcast.cfg > Makefile.cfg
 make
