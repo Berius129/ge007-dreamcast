@@ -13,6 +13,7 @@ toolchain/kos/
 toolchain/dc/
 toolchain/build.log
 toolchain/environ.sh
+toolchain/flycast/
 
 # Build outputs and logs
 build/
