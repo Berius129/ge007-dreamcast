@@ -18,6 +18,8 @@ static condvar_t sMqCond = COND_INITIALIZER;
 
 /* ---- Threads ---- */
 
+static OSThread *current(void);
+
 #define MAX_THREADS 16
 
 static struct {
@@ -49,14 +51,60 @@ static int thread_slot(OSThread *t) {
     return -1;
 }
 
+/* The game threads' stacks: ours, not KOS's, each between two guard zones filled with a
+   pattern, so a write past either end lands in a guard (checked by dc_stack_guards_check)
+   instead of KallistiOS's own structures next to the stack in its heap */
+#define DC_STACK_SIZE (64 * 1024)
+#define DC_GUARD_SIZE 4096
+#define DC_GUARD_WORD 0xC0DEF00Du
+static struct {
+    u32 lo[DC_GUARD_SIZE / 4];
+    u8 stack[DC_STACK_SIZE];
+    u32 hi[DC_GUARD_SIZE / 4];
+} sStacks[MAX_THREADS] __attribute__((aligned(32)));
+
+static void guards_fill(int i) {
+    int k;
+
+    for (k = 0; k < DC_GUARD_SIZE / 4; k++) {
+        sStacks[i].lo[k] = DC_GUARD_WORD;
+        sStacks[i].hi[k] = DC_GUARD_WORD;
+    }
+}
+
+/* Debug: the first guard word overwritten near a stack's ends (the 16 words closest to it:
+   the first an overflow reaches), as (slot << 16 | word), +0x8000 for the upper guard; or -1 */
+int dc_stack_guards_check(void) {
+    int i, k;
+
+    for (i = 0; i < MAX_THREADS; i++) {
+        if (sThreads[i].kt == NULL) {
+            continue;
+        }
+        for (k = 0; k < 16; k++) {
+            if (sStacks[i].hi[k] != DC_GUARD_WORD) {
+                return (i << 16) | 0x8000 | k;
+            }
+            if (sStacks[i].lo[DC_GUARD_SIZE / 4 - 1 - k] != DC_GUARD_WORD) {
+                return (i << 16) | k;
+            }
+        }
+    }
+    return -1;
+}
+
 static void *thread_start(void *param) {
     const int i = (int) param;
 
     sThreads[i].entry(sThreads[i].arg);
-    /* The thread ended (on the N64 it would just stop): KOS frees it, forget it */
+    /* The thread's function returned (on the N64 the thread is then destroyed). The KOS
+       thread is kept, asleep: letting it end had KOS free and reuse its memory while the
+       game could still name it (osSetThreadPri, the crash handler's thread lists) */
     dc_log("thread %d ended\n", (int) sThreads[i].t->id);
     sThreads[i].t->state = OS_STATE_STOPPED;
-    sThreads[i].kt = NULL;
+    for (;;) {
+        thd_sleep(1000000);
+    }
     return NULL;
 }
 
@@ -90,7 +138,9 @@ void osStartThread(OSThread *t) {
     }
     memset(&attr, 0, sizeof(attr));
     attr.create_detached = true;
-    attr.stack_size = 64 * 1024;
+    guards_fill(i);
+    attr.stack_ptr = sStacks[i].stack;
+    attr.stack_size = DC_STACK_SIZE;
     attr.prio = kos_prio(t->priority);
     attr.label = "n64";
     t->state = OS_STATE_RUNNABLE;
@@ -166,6 +216,40 @@ void dc_thread_report(void) {
     }
 }
 
+/* Debug: the first game thread whose KOS structure looks broken (tid out of range, stack
+   outside RAM), or -1 */
+int dc_threads_check(void) {
+    int i;
+
+    for (i = 0; i < MAX_THREADS; i++) {
+        kthread_t *kt = sThreads[i].kt;
+
+        if (kt != NULL) {
+            const u32 st = (u32) kt->stack;
+
+            if (kt->tid <= 0 || kt->tid > 1000 || st < 0x8C000000 || st >= 0x8D000000) {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+/* Debug: describe every game thread's KOS structure and stack */
+void dc_threads_describe(void) {
+    int i;
+
+    for (i = 0; i < MAX_THREADS; i++) {
+        kthread_t *kt = sThreads[i].kt;
+
+        if (kt != NULL) {
+            dbgio_printf("  slot %d id %d kt %08x tid %d stack %08x-%08x\n", i, (int) sThreads[i].t->id,
+                         (unsigned int) kt, (int) kt->tid, (unsigned int) kt->stack,
+                         (unsigned int) kt->stack + (unsigned int) kt->stack_size);
+        }
+    }
+}
+
 /* ---- Message queues ---- */
 
 void osCreateMesgQueue(OSMesgQueue *mq, OSMesg *msg, s32 count) {
@@ -177,7 +261,32 @@ void osCreateMesgQueue(OSMesgQueue *mq, OSMesg *msg, s32 count) {
     mq->msg = msg;
 }
 
+/* Debug (DC_MQ_DEBUG=1): the first send to, and the first block on, each queue */
+#ifndef DC_MQ_DEBUG
+#define DC_MQ_DEBUG 0
+#endif
+static OSMesgQueue *sMqSeenSend[64], *sMqSeenBlock[64];
+
+static void mq_note(OSMesgQueue **seen, const char *what, OSMesgQueue *mq) {
+    int i;
+
+    for (i = 0; i < 64 && seen[i] != NULL; i++) {
+        if (seen[i] == mq) {
+            return;
+        }
+    }
+    if (i < 64) {
+        OSThread *t = current();
+
+        seen[i] = mq;
+        dc_log("mq %s %08x by t%d\n", what, (unsigned int) mq, t != NULL ? (int) t->id : -1);
+    }
+}
+
 static s32 put(OSMesgQueue *mq, OSMesg msg, s32 flag, int jam) {
+    if (DC_MQ_DEBUG) {
+        mq_note(sMqSeenSend, "send", mq);
+    }
     mutex_lock(&sMqLock);
     while (mq->validCount >= mq->msgCount) {
         if (flag == OS_MESG_NOBLOCK) {
@@ -213,6 +322,14 @@ s32 osRecvMesg(OSMesgQueue *mq, OSMesg *msg, s32 flag) {
         if (flag == OS_MESG_NOBLOCK) {
             mutex_unlock(&sMqLock);
             return -1;
+        }
+        if (DC_MQ_DEBUG) {
+            mutex_unlock(&sMqLock);
+            mq_note(sMqSeenBlock, "block", mq);
+            mutex_lock(&sMqLock);
+            if (mq->validCount != 0) {
+                break;
+            }
         }
         cond_wait(&sMqCond, &sMqLock);
     }

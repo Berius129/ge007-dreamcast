@@ -202,17 +202,44 @@ Also:
 - **`dc_log` writes straight to the debug port** (`dbgio`): stdio's buffer delayed lines
   and lost the last ones at a crash.
 
+### Graphics tasks: what held them, what broke after
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| no graphics task, ever | the VI shim moved "current" frame buffer on every swap, so current != next forever, and the scheduler (`__scTaskReady`) waits for them to match | as on the N64: the swap names the next buffer, the retrace makes it current (`vi.c`) |
+| main loop asleep for good | `initModelHitEntryFreeList` writes a ModelHitEntry[600] pool from `g_ModelHitEntries`, declared as `char[0xC]` + 30 placeholder variables (contiguous on the N64): it wrote links over `gfxFrameMsgQ`'s capacity, so every retrace message was dropped | one real 600-entry table; `g_ModelHitEntriesPenultimate` = entry 598 (`dc_syms.ld`) |
+| KOS panic, thread list corrupt (~4 s) | zlib's Huffman tables (up to 1440 entries, 0x2D00 bytes) in 0x2100-byte buffers, or in `music.c` a single `struct huft`: the excess went past the main thread's stack into KOS's thread structures | every Huffman buffer gets the maximum (`ob.c`, `bg.c`, `music.c`, `image.c`); texture decode buffers too |
+| crashes only with `DC_TRACE` | the game's own `str.c` and `sprintf` replaced newlib's for KallistiOS, which then ran instrumented game code | `str.c` dropped (newlib's), the game's `sprintf` renamed `dc_game_sprintf` |
+
+Also:
+- **Stacks:** game threads run on our own stacks (`thread.c`, 64 KB each), between 4 KB
+  guard zones; an overflow lands in a guard, not in KOS's heap.
+- **Build flags:** `-fno-toplevel-reorder -fno-common` keep the decomp's declaration order,
+  so placeholder blocks stay contiguous.
+- **Finished threads** sleep instead of exiting (KOS reused their memory while the game
+  could still name them).
+- **`abort()` inside an interrupt** stops without sleeping (that turned one assert into a
+  double fault).
+
+More debugging aids:
+- **`DC_TRACE_QUIET=1`:** the hook only records, nothing prints (no thread waits on the
+  debug port).
+- **`DC_TRACE_WATCH*`:**
+  - `_STACKS`: a write into a stack guard;
+  - `_THREADS`: a broken KOS thread structure;
+  - `DC_TRACE_WATCH`: a watched variable changed.
+- **`DC_MQ_DEBUG=1`:** the first send to, and block on, each message queue.
+- **`DC_CFLAGS`:** passes such flags to the port's C.
+
 ### Status
 
-The game boots and runs stably, 60 s and more, no crash:
-- its threads, the 60 Hz retrace and audio tasks to the RSP;
-- the main thread loads the stage and decompresses textures from the ROM on the GD-ROM.
-
-No graphics task yet: next, find what the main thread waits for.
+- **What runs:** about 900 graphics tasks: the main loop builds and submits frames (nothing is
+  drawn yet, the display list interpreter is phase 3).
+- **Where it stops:** at retrace ~1080 (18 s, deterministic), the VI shim's retrace semaphore
+  (`sRetrace`, `vi.c`) is found overwritten: `sem_signal` asserts in the vblank interrupt.
+  Its neighbours are the port's own variables, so it is a stray write, to find with the same
+  watches.
 
 Points to check:
-- `gunfire.c:800` writes `((f32 *) stackpad2)[-8]`, another stack-layout trick (sets a local
-  through another's address);
-- `initpathtablelinks.c` keeps another GCC trap (now visible through `abort()`);
-- other raw reads of structures compiled in C with bitfields (`image_entry`-like) or of N64
-  data.
+- `gunfire.c:800` writes `((f32 *) stackpad2)[-8]` (a stack-layout trick);
+- other "first piece + placeholders" blocks, and buffers sized by IDO's frame layout.

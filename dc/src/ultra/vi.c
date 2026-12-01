@@ -7,6 +7,9 @@
 #include "dc_ultra.h"
 
 /* Debug: every second, where each game thread is (thread.c) */
+#ifndef DC_TRACE_QUIET
+#define DC_TRACE_QUIET 0
+#endif
 #ifndef DC_THREAD_REPORT
 #define DC_THREAD_REPORT 0
 #endif
@@ -35,7 +38,41 @@ static void *vi_thread(void *param) {
     for (;;) {
         sem_wait(&sRetrace);
         count++;
+        sFbCurrent = sFbNext; /* the VI shows what was swapped in */
         {
+            /* Debug: a write past the game's arena (dc_main.c), once */
+            extern int dc_arena_guard_check(u32 *value);
+            extern void dc_trace_dump_all(void) __attribute__((weak));
+            static int reported;
+            u32 v;
+            int at;
+
+            if (!reported && (at = dc_arena_guard_check(&v)) >= 0) {
+                reported = 1;
+                dc_log("arena guard: word %d overwritten with %08x at retrace %u\n", at, (unsigned int) v,
+                       (unsigned int) count);
+                if (dc_trace_dump_all != NULL) {
+                    dc_trace_dump_all();
+                }
+            }
+        }
+        if (DC_THREAD_REPORT) {
+            /* Debug: catch the frame gfxFrameMsgQ's capacity gets overwritten */
+            extern OSMesgQueue gfxFrameMsgQ;
+            extern void dc_trace_dump_all(void) __attribute__((weak));
+            static s32 last = -12345;
+
+            if (gfxFrameMsgQ.msgCount != last) {
+                dc_log("gfxFrameMsgQ.msgCount %d -> %d at retrace %u\n", (int) last,
+                       (int) gfxFrameMsgQ.msgCount, (unsigned int) count);
+                last = gfxFrameMsgQ.msgCount;
+                if (dc_trace_dump_all != NULL) {
+                    dc_trace_dump_all();
+                }
+            }
+        }
+        {
+            /* With DC_TRACE: the last function each thread entered, when it changed */
             extern void dc_trace_report(void) __attribute__((weak));
 
             if (dc_trace_report != NULL) {
@@ -47,7 +84,14 @@ static void *vi_thread(void *param) {
 
             dc_log("vi: retrace %u\n", (unsigned int) count);
             if (DC_THREAD_REPORT && count % 60 == 0) {
+                extern OSMesgQueue gfxFrameMsgQ;
+                extern s32 g_MainStageNum;
+                extern u32 copy_of_osgetcount_value_1;
+
                 dc_thread_report();
+                dc_log("  gfxFrameMsgQ valid %d/%d, stage %d, elapsed %u\n", (int) gfxFrameMsgQ.validCount,
+                       (int) gfxFrameMsgQ.msgCount, (int) g_MainStageNum,
+                       (unsigned int) (osGetCount() - copy_of_osgetcount_value_1));
             }
         }
         if (sViMq != NULL && count % sViEvery == 0) {
@@ -81,8 +125,10 @@ void osViSetEvent(OSMesgQueue *mq, OSMesg msg, u32 retraceCount) {
     sViEvery = retraceCount != 0 ? retraceCount : 1;
 }
 
+/* As on the N64: the swap only names the next frame buffer; the VI takes it at the next
+   retrace (vi_thread). Until then current != next, which the scheduler waits on before
+   starting the next graphics task. */
 void osViSwapBuffer(void *fb) {
-    sFbCurrent = sFbNext;
     sFbNext = fb;
 }
 

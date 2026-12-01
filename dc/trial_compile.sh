@@ -18,6 +18,9 @@ cd "$MIRROR"
 DEFS="-DVERSION_US -DLANG_US -DREFRESH_NTSC -DLEFTOVERDEBUG -DLEFTOVERSPECTRUM -DBUGFIX_R0 -DTARGET_DC"
 # platform_info.h's endianness test, answered for the SH-4 (little-endian)
 DEFS="$DEFS -D__BYTE_ORDER__=1234 -D__ORDER_LITTLE_ENDIAN__=1234 -D__ORDER_BIG_ENDIAN__=4321"
+# The game's own sprintf (src/sprintf.c, over libultra's _Printf) is renamed for the game: as
+# "sprintf" it replaced newlib's for KallistiOS too
+DEFS="$DEFS -Dsprintf=dc_game_sprintf"
 INC="-I $ROOT/dc/include -I . -I include -I include/PR -I src -I src/game -I src/inflate -I src/libultra"
 PPFLAGS="-E -Xcpluscomm -woff 609,649,709,712,807,838,763"
 # IDO-era code indexes past fixed arrays, dereferences what GCC can prove null, overflows
@@ -25,6 +28,9 @@ PPFLAGS="-E -Xcpluscomm -woff 609,649,709,712,807,838,763"
 FLAGS="-ml -m4-single -O1 -std=gnu89 -funsigned-char -fpermissive -fms-extensions -fno-strict-aliasing -w"
 FLAGS="$FLAGS -fwrapv -fno-aggressive-loop-optimizations -fno-isolate-erroneous-paths-dereference"
 FLAGS="$FLAGS -fno-delete-null-pointer-checks"
+# The decomp declares some tables as a first piece plus placeholder variables that only add
+# up when laid out in declaration order, as IDO did (g_ModelHitEntries was one): keep it
+FLAGS="$FLAGS -fno-toplevel-reorder -fno-common"
 # DC_TRACE=1: every game function reports its first call (dc/src/dc_trace.c)
 [ "${DC_TRACE:-0}" = 1 ] && FLAGS="$FLAGS -finstrument-functions"
 if [ $# -eq 0 ]; then

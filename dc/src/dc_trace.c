@@ -6,6 +6,19 @@
  */
 #include "ultra/dc_ultra.h"
 
+#ifndef DC_TRACE_WATCH_STACKS
+#define DC_TRACE_WATCH_STACKS 0
+#endif
+#ifndef DC_TRACE_WATCH_THREADS
+#define DC_TRACE_WATCH_THREADS 0
+#endif
+#ifndef DC_TRACE_WATCH
+#define DC_TRACE_WATCH 0
+#endif
+#ifndef DC_TRACE_QUIET
+#define DC_TRACE_QUIET 0
+#endif
+
 #define TRACE_SLOTS 16384
 static void *sTraceSeen[TRACE_SLOTS];
 
@@ -14,7 +27,7 @@ void __cyg_profile_func_exit(void *fn, void *site) __attribute__((no_instrument_
 
 /* From the first call of this function on, every call is printed (up to a limit): set by
    name below when chasing a crash (NULL: first calls only) */
-extern void texInflateNonZlib(void);
+extern void updateFrameCounters(void);
 static void *const sTraceAllFrom = NULL;
 static int sTraceAll;
 static u32 sTraceAllCount;
@@ -43,10 +56,75 @@ void __cyg_profile_func_enter(void *fn, void *site) {
     u32 i;
     kthread_t *self = thd_get_current();
 
+#if DC_TRACE_WATCH_STACKS
+    {
+        /* Debug: the first function entered after a write into a stack guard zone */
+        extern int dc_stack_guards_check(void);
+        static int fired;
+        int g;
+
+        if (!fired && (g = dc_stack_guards_check()) >= 0) {
+            fired = 1;
+            dbgio_printf("W stack guard %08x: tid %d now %08x from %08x, before %08x from %08x\n", g,
+                         self != NULL ? (int) self->tid : -1, (unsigned int) fn, (unsigned int) site,
+                         self != NULL && self->tid < TRACE_TIDS ? (unsigned int) sLastFn[self->tid] : 0,
+                         self != NULL && self->tid < TRACE_TIDS ? (unsigned int) sLastSite[self->tid] : 0);
+        }
+    }
+#endif
+#if DC_TRACE_WATCH_THREADS
+    {
+        /* Debug: the first function entered after a game thread's KOS structure breaks */
+        extern int dc_threads_check(void);
+        extern void dc_threads_describe(void);
+        static int fired, described;
+
+        if (!described && self != NULL && self->tid == 4) {
+            /* once, early: the layout while it is intact */
+            described = 1;
+            dbgio_printf("threads at start:\n");
+            dc_threads_describe();
+        }
+        if (!fired && dc_threads_check() >= 0) {
+            fired = 1;
+            dbgio_printf("broken slot %d\n", dc_threads_check());
+            dc_threads_describe();
+            dbgio_printf("W threads: tid %d now %08x from %08x, before %08x from %08x\n",
+                         self != NULL ? (int) self->tid : -1, (unsigned int) fn, (unsigned int) site,
+                         self != NULL && self->tid < TRACE_TIDS ? (unsigned int) sLastFn[self->tid] : 0,
+                         self != NULL && self->tid < TRACE_TIDS ? (unsigned int) sLastSite[self->tid] : 0);
+        }
+    }
+#endif
+#if DC_TRACE_WATCH
+    {
+        /* Debug: the first function entered after gfxFrameMsgQ's capacity changes, and the
+           one this thread entered before it */
+        extern OSMesgQueue gfxFrameMsgQ;
+        static int armed, fired;
+
+        if (!fired) {
+            if (gfxFrameMsgQ.msgCount == 32) {
+                armed = 1;
+            } else if (armed) {
+                fired = 1;
+                dbgio_printf("W tid %d now %08x from %08x, before %08x from %08x, msgCount %08x\n",
+                             self != NULL ? (int) self->tid : -1, (unsigned int) fn, (unsigned int) site,
+                             self != NULL && self->tid < TRACE_TIDS ? (unsigned int) sLastFn[self->tid] : 0,
+                             self != NULL && self->tid < TRACE_TIDS ? (unsigned int) sLastSite[self->tid] : 0,
+                             (unsigned int) gfxFrameMsgQ.msgCount);
+            }
+        }
+    }
+#endif
     if (self != NULL && self->tid < TRACE_TIDS) {
         sLastFn[self->tid] = fn;
         sLastSite[self->tid] = site;
     }
+#if DC_TRACE_QUIET
+    /* Only the last-function table: no printing, so no thread waits on the debug port */
+    return;
+#endif
 
     if (fn == sTraceAllFrom) {
         sTraceAll = 1;
@@ -74,4 +152,16 @@ void __cyg_profile_func_enter(void *fn, void *site) {
 void __cyg_profile_func_exit(void *fn, void *site) {
     (void) fn;
     (void) site;
+}
+
+/* Every thread's last function, now (not only the ones that changed) */
+void dc_trace_dump_all(void) __attribute__((no_instrument_function));
+void dc_trace_dump_all(void) {
+    int t;
+
+    for (t = 0; t < TRACE_TIDS; t++) {
+        if (sLastFn[t] != NULL) {
+            dbgio_printf("D %d %08x %08x\n", t, (unsigned int) sLastFn[t], (unsigned int) sLastSite[t]);
+        }
+    }
 }

@@ -53,10 +53,12 @@ void osSpTaskLoad(OSTask *task) {
 }
 
 void osSpTaskStartGo(OSTask *task) {
-    static u32 n;
+    static u32 n[3];
+    const int type = task != NULL && task->t.type >= 1 && task->t.type <= 2 ? (int) task->t.type : 0;
 
-    if (++n <= 3 || n % 300 == 0) {
-        dc_log("sp: task %u type %d\n", (unsigned int) n, task != NULL ? (int) task->t.type : -1);
+    if (++n[type] <= 3 || n[type] % 300 == 0) {
+        dc_log("sp: %s task %u\n", type == M_GFXTASK ? "gfx" : type == M_AUDTASK ? "audio" : "other",
+               (unsigned int) n[type]);
     }
     dc_post_event(OS_EVENT_SP);
     if (task != NULL && task->t.type == M_GFXTASK) {

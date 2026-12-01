@@ -16,8 +16,37 @@ KOS_INIT_FLAGS(INIT_DEFAULT);
    (tlb_manage.c). Here that span is this arena: the link script sets _bssSegmentEnd to it,
    and a fixup ends the TLB area at dc_game_arena_end. 4 MB, the N64's whole RAM. */
 #define DC_ARENA_SIZE (4 * 1024 * 1024)
-u8 dc_game_arena[DC_ARENA_SIZE] __attribute__((aligned(64)));
-u8 *const dc_game_arena_end = dc_game_arena + DC_ARENA_SIZE;
+/* The arena, then a guard zone right after it (debug: a pattern checked every frame by
+   dc_arena_guard_check, to catch writes past the game's memory) */
+#define DC_GUARD_WORDS (64 * 1024 / 4)
+struct {
+    u8 arena[DC_ARENA_SIZE];
+    u32 guard[DC_GUARD_WORDS];
+} dc_game_arena_block __attribute__((aligned(64)));
+#define sArena dc_game_arena_block
+u8 *const dc_game_arena = sArena.arena;
+u8 *const dc_game_arena_end = sArena.arena + DC_ARENA_SIZE;
+
+void dc_arena_guard_init(void) {
+    int i;
+
+    for (i = 0; i < DC_GUARD_WORDS; i++) {
+        sArena.guard[i] = 0xDEADBEEF;
+    }
+}
+
+/* The first guard word overwritten (and its value), or -1 */
+int dc_arena_guard_check(u32 *value) {
+    int i;
+
+    for (i = 0; i < DC_GUARD_WORDS; i++) {
+        if (sArena.guard[i] != 0xDEADBEEF) {
+            *value = sArena.guard[i];
+            return i;
+        }
+    }
+    return -1;
+}
 
 extern OSThread mainThread;
 void mainproc(void *args);
@@ -26,6 +55,7 @@ int main(int argc, char **argv) {
     (void) argc;
     (void) argv;
     dc_log("ge007-dreamcast\n");
+    dc_arena_guard_init();
     osInitialize();
     {
         u32 w = 0;
@@ -94,7 +124,13 @@ u32 tlbRandomGetNext(void) {
 /* A trap GCC inserted, or a real abort: on KOS it would reboot silently, so say where from
    and stop here */
 void abort(void) {
-    dc_log("abort() called from %08x\n", (unsigned int) __builtin_return_address(0));
+    dbgio_printf("abort() called from %08x\n", (unsigned int) __builtin_return_address(0));
+    if (irq_inside_int()) {
+        /* inside an interrupt (a failed assert there): no sleeping, just stop */
+        irq_disable();
+        for (;;) {
+        }
+    }
     for (;;) {
         thd_sleep(1000);
     }

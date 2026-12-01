@@ -2,7 +2,7 @@
    The ROM offsets of files and segments are generated (dc/tools/gen_romsyms.py). */
 
 /* The game's memory starts at the port's arena (dc/src/dc_main.c; boss.c) */
-__bssSegmentEnd = _dc_game_arena;
+__bssSegmentEnd = _dc_game_arena_block;
 
 /* The code: the crash handler's stack walk checks addresses against it */
 __codeSegmentStart = 0x8C010000;
@@ -25,3 +25,6 @@ _rspbootTextEnd = 0;
 
 /* image.c: the texture pool is a whole struct texpool at this symbol (dc/tools/fixups.py) */
 _ptr_texture_alloc_start = _dc_texpool_storage;
+
+/* objecthandler.c: entry 598 of the ModelHitEntry[600] pool (dc/tools/fixups.py) */
+_g_ModelHitEntriesPenultimate = _g_ModelHitEntries + 598 * 0x14;

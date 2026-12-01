@@ -186,16 +186,16 @@ def xstdio(text, path):
 
 @fix("src/str.c")
 def str_c(text, path):
-    # The game's strtol (standard behaviour) clashes with newlib's, which the link pulls in
-    # for a symbol of the same object: newlib's serves both
-    if "#ifndef TARGET_DC /* newlib's strtol */" in text:
+    # The game's own C library (strcpy, strncpy, strcat, strcmp, strncmp, toupper, isdigit,
+    # isalpha, isspace, strtol: standard behaviour) would replace newlib's for KallistiOS too:
+    # KOS would run game code (instrumented with DC_TRACE, which broke thread creation), and
+    # strtol clashed in the link. newlib's serve the game.
+    if "#ifndef TARGET_DC /* newlib's C library */" in text:
         return text
-    start = text.find("long int strtol(const char *str, char **endptr, int base) {")
-    if start < 0:
-        raise SystemExit("fixups: src/str.c: strtol not found")
-    end = text.find("\n}\n", start) + 3
-    return (text[:start] + "#ifndef TARGET_DC /* newlib's strtol */\n" + text[start:end]
-            + "#endif\n" + text[end:])
+    first = text.find("char *strcpy(")
+    if first < 0:
+        raise SystemExit("fixups: src/str.c: strcpy not found")
+    return text[:first] + "#ifndef TARGET_DC /* newlib's C library */\n" + text[first:] + "\n#endif\n"
 
 
 @fix("src/music.c")
@@ -309,6 +309,68 @@ def chrprop_textures(text, path):
 @fix("src/game/propobj.c")
 def propobj_textures(text, path):
     return sub_once(text, "((u8 *)&g_Textures[texturenum])[0] & 0x0f", "g_Textures[texturenum].hitTexture", path)
+
+
+@fix("src/game/objecthandler.c")
+def objecthandler(text, path):
+    # g_ModelHitEntries starts a ModelHitEntry[600] pool (0x14 bytes each) that the decomp
+    # declares as a 12-byte array followed by 30 placeholder variables up to
+    # g_ModelHitEntriesPenultimate (entry 598): on the N64 the linker kept them in a row.
+    # GCC places them apart, and initModelHitEntryFreeList wrote 600 entries' links over
+    # whatever followed (gfxFrameMsgQ: the main loop never woke). One real table here;
+    # g_ModelHitEntriesPenultimate is entry 598 (dc/ld/dc_syms.ld).
+    start = text.find("char g_ModelHitEntries[0xC];\n")
+    end_marker = "char g_ModelHitEntriesPenultimate[0x28];\n"
+    end = text.find(end_marker)
+    if start < 0 or end < 0:
+        if "/* dc: ModelHitEntry[600] */" in text:
+            return text
+        raise SystemExit("fixups: src/game/objecthandler.c: hit entry block not found")
+    return (text[:start] + "/* dc: ModelHitEntry[600] */\n"
+            "char g_ModelHitEntries[600 * 0x14] __attribute__((aligned(8)));\n"
+            + text[end + len(end_marker):])
+
+
+@fix("src/game/image.c")
+def image_scratch(text, path):
+    # texInflateZlib decompresses a texture level (up to 4096 texels, width * height < 4097)
+    # into scratch2[0x800], with the Huffman tables in scratch[0x2100]; texInflateNonZlib
+    # decodes up to 4 channels of 4096 texels into scratch[0x2000]. On the N64 IDO's frame
+    # layout let the overflows go unnoticed; here they ran past the top of the main thread's
+    # stack into KallistiOS's thread structures (kernel panic). Room for the maximum here.
+    text = sub_once(text, "    u8 scratch2[0x800];\n    u8 scratch[0x2100];\n",
+                    "    u8 scratch2[0x1000 + 0x40]; /* dc: was 0x800 */\n"
+                    "    u8 scratch[0x2D00]; /* dc: was 0x2100 */\n", path)
+    return sub_once(text, "    u8 scratch[0x2000];\n",
+                    "    u8 scratch[0x4000 + 0x40]; /* dc: was 0x2000 */\n", path)
+
+
+# zlib's Huffman tables (zlib_huft_build) need up to 1440 entries of 8 bytes (0x2D00) for a
+# dynamic block. The game's buffers are 0x2100 bytes, or in music.c a single entry: on the
+# N64, IDO's frame layout left the excess somewhere harmless; here it ran past the main
+# thread's stack (caught by the stack guards). Each buffer gets the maximum, plus margin.
+HUFT_ROOM = "0x2D00 + 0x100"
+
+
+@fix("src/game/ob.c")
+def ob_huft(text, path):
+    text = sub_once(text, "    u8  buffer[0x2100];\n", f"    u8  buffer[{HUFT_ROOM}]; /* dc: was 0x2100 */\n", path)
+    return sub_once(text, "    u8 buffer[8448];\n", f"    u8 buffer[{HUFT_ROOM}]; /* dc: was 8448 */\n", path)
+
+
+@fix("src/game/bg.c")
+def bg_huft(text, path):
+    return sub_once(text, "    u8 buffer[0x2100];\n", f"    u8 buffer[{HUFT_ROOM}]; /* dc: was 0x2100 */\n", path)
+
+
+@fix("src/music.c")
+def music_huft(text, path):
+    if "/* dc: was one entry */" in text:
+        return text
+    n = text.count("    struct huft hlist;\n")
+    if n == 0:
+        raise SystemExit("fixups: src/music.c: hlist not found")
+    return text.replace("    struct huft hlist;\n", "    struct huft hlist[1440 + 32]; /* dc: was one entry */\n")
 
 
 def main():
