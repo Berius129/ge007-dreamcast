@@ -6,6 +6,11 @@
  */
 #include "dc_ultra.h"
 
+/* Debug: every second, where each game thread is (thread.c) */
+#ifndef DC_THREAD_REPORT
+#define DC_THREAD_REPORT 0
+#endif
+
 u32 osTvType = OS_TV_NTSC;
 OSViMode osViModeTable[56];
 
@@ -30,8 +35,20 @@ static void *vi_thread(void *param) {
     for (;;) {
         sem_wait(&sRetrace);
         count++;
-        if (count <= 3 || count % 300 == 0) {
+        {
+            extern void dc_trace_report(void) __attribute__((weak));
+
+            if (dc_trace_report != NULL) {
+                dc_trace_report();
+            }
+        }
+        if (count <= 3 || count % 60 == 0) {
+            extern void dc_thread_report(void);
+
             dc_log("vi: retrace %u\n", (unsigned int) count);
+            if (DC_THREAD_REPORT && count % 60 == 0) {
+                dc_thread_report();
+            }
         }
         if (sViMq != NULL && count % sViEvery == 0) {
             osSendMesg(sViMq, sViMsg, OS_MESG_NOBLOCK);

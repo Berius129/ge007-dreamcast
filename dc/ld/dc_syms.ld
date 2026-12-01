@@ -22,3 +22,6 @@ _aspMainTextStart = 0;
 _aspMainDataStart = 0;
 _rspbootTextStart = 0;
 _rspbootTextEnd = 0;
+
+/* image.c: the texture pool is a whole struct texpool at this symbol (dc/tools/fixups.py) */
+_ptr_texture_alloc_start = _dc_texpool_storage;

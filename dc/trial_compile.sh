@@ -20,7 +20,13 @@ DEFS="-DVERSION_US -DLANG_US -DREFRESH_NTSC -DLEFTOVERDEBUG -DLEFTOVERSPECTRUM -
 DEFS="$DEFS -D__BYTE_ORDER__=1234 -D__ORDER_LITTLE_ENDIAN__=1234 -D__ORDER_BIG_ENDIAN__=4321"
 INC="-I $ROOT/dc/include -I . -I include -I include/PR -I src -I src/game -I src/inflate -I src/libultra"
 PPFLAGS="-E -Xcpluscomm -woff 609,649,709,712,807,838,763"
+# IDO-era code indexes past fixed arrays, dereferences what GCC can prove null, overflows
+# signed ints: GCC's optimizations that assume none of that (and turn it into traps) are off
 FLAGS="-ml -m4-single -O1 -std=gnu89 -funsigned-char -fpermissive -fms-extensions -fno-strict-aliasing -w"
+FLAGS="$FLAGS -fwrapv -fno-aggressive-loop-optimizations -fno-isolate-erroneous-paths-dereference"
+FLAGS="$FLAGS -fno-delete-null-pointer-checks"
+# DC_TRACE=1: every game function reports its first call (dc/src/dc_trace.c)
+[ "${DC_TRACE:-0}" = 1 ] && FLAGS="$FLAGS -finstrument-functions"
 if [ $# -eq 0 ]; then
     set -- src/*.c src/game/*.c src/inflate/*.c assets/oddtextures.c assets/animationtable_data.c \
         assets/animationtable_entries.c assets/font_dl.c assets/font_chardataj.c assets/font_chardatae.c \

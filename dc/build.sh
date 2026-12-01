@@ -16,7 +16,8 @@ python3 "$ROOT/dc/tools/gen_romsyms.py" "$ROOT/ge007" "$OUT/romsyms.ld"
     assets/oddtextures.c assets/animationtable_data.c assets/animationtable_entries.c \
     assets/font_dl.c assets/font_chardataj.c assets/font_chardatae.c assets/rarewarelogo.c \
     assets/font/*.c src/libultrare/libc/xprintf.c src/libultra/libc/xlitob.c \
-    src/libultra/libc/xldtob.c) | tee "$OUT/compile.log" | head -3
+    src/libultra/libc/xldtob.c) > "$OUT/compile.log"
+grep -E "^ok=" "$OUT/compile.log"
 if ! grep -q " bad=0" "$OUT/compile.log"; then
     echo "Game files failed to compile: see $OUT/compile.log and $OBJ/*.err" >&2
     exit 1

@@ -11,6 +11,7 @@
 #include "dc_ultra.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 static mutex_t sMqLock = MUTEX_INITIALIZER;
 static condvar_t sMqCond = COND_INITIALIZER;
@@ -52,6 +53,10 @@ static void *thread_start(void *param) {
     const int i = (int) param;
 
     sThreads[i].entry(sThreads[i].arg);
+    /* The thread ended (on the N64 it would just stop): KOS frees it, forget it */
+    dc_log("thread %d ended\n", (int) sThreads[i].t->id);
+    sThreads[i].t->state = OS_STATE_STOPPED;
+    sThreads[i].kt = NULL;
     return NULL;
 }
 
@@ -142,6 +147,25 @@ void osStopThread(OSThread *t) {
     dc_log("osStopThread: thread %d not stopped\n", t != NULL ? (int) t->id : -1);
 }
 
+/* Debug: where each game thread is (its saved PC and stack pointer) and its stack's bounds;
+   a "!" marks a stack pointer outside its stack */
+void dc_thread_report(void) {
+    int i;
+
+    for (i = 0; i < MAX_THREADS; i++) {
+        kthread_t *kt = sThreads[i].kt;
+
+        if (kt != NULL && kt != thd_get_current()) {
+            const u32 sp = kt->context.r[15];
+            const u32 lo = (u32) kt->stack, hi = lo + (u32) kt->stack_size;
+
+            dc_log("  t%d pc %08x pr %08x sp %08x [%08x-%08x]%s\n", (int) sThreads[i].t->id,
+                   (unsigned int) kt->context.pc, (unsigned int) kt->context.pr, (unsigned int) sp,
+                   (unsigned int) lo, (unsigned int) hi, sp < lo || sp > hi ? " !" : "");
+        }
+    }
+}
+
 /* ---- Message queues ---- */
 
 void osCreateMesgQueue(OSMesgQueue *mq, OSMesg *msg, s32 count) {
@@ -224,25 +248,21 @@ void dc_post_event(OSEvent e) {
     }
 }
 
-/* ---- Interrupt mask ---- */
-
-static int sMaskDepth;
-static irq_mask_t sMaskSaved;
+/* ---- Interrupt mask ----
+   Like the N64's: returns the previous mask and sets the new one, on the calling thread's
+   own status register (each KOS thread has its own SR, so nothing is shared between
+   threads). Masked = the SH-4's interrupt level at 15; any mask but OS_IM_NONE unmasks.
+   The previous state comes back as OS_IM_ALL or OS_IM_NONE, which restores it exactly when
+   the game passes it back (nesting included). */
 
 OSIntMask osSetIntMask(OSIntMask mask) {
-    if (mask == OS_IM_NONE) {
-        const irq_mask_t old = irq_disable();
+    const irq_mask_t old = irq_disable();
+    const int was_enabled = ((old >> 4) & 0xF) != 0xF;
 
-        if (sMaskDepth++ == 0) {
-            sMaskSaved = old;
-        }
-        return OS_IM_ALL;
+    if (mask != OS_IM_NONE) {
+        irq_restore(old & ~(irq_mask_t) 0xF0); /* the same SR, interrupt level 0 */
     }
-    /* Anything else restores what the matching OS_IM_NONE masked */
-    if (sMaskDepth > 0 && --sMaskDepth == 0) {
-        irq_restore(sMaskSaved);
-    }
-    return OS_IM_NONE;
+    return was_enabled ? OS_IM_ALL : OS_IM_NONE;
 }
 
 /* ---- Time: the N64's count register runs at 46.875 MHz ---- */
@@ -287,10 +307,14 @@ int osSetTimer(OSTimer *t, OSTime countdown, OSTime interval, OSMesgQueue *mq, O
 
 /* ---- Debug output ---- */
 
+/* Straight to the debug port (dbgio), unbuffered: stdio's buffer would hold the last
+   lines back, and lose them when the machine stops */
 void dc_log(const char *fmt, ...) {
+    char buf[256];
     va_list ap;
 
     va_start(ap, fmt);
-    vprintf(fmt, ap);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    dbgio_write_str(buf);
 }

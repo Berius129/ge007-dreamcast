@@ -90,3 +90,12 @@ void resolve_TLBaddress_for_InvalidHit(void) {
 u32 tlbRandomGetNext(void) {
     return 0;
 }
+
+/* A trap GCC inserted, or a real abort: on KOS it would reboot silently, so say where from
+   and stop here */
+void abort(void) {
+    dc_log("abort() called from %08x\n", (unsigned int) __builtin_return_address(0));
+    for (;;) {
+        thd_sleep(1000);
+    }
+}

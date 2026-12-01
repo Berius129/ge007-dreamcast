@@ -169,17 +169,50 @@ prints the debug output (KOS's `printf`). Flycast now and then fails while start
   converts the whole tree once each: banks, instruments, sounds, envelopes, wave tables,
   ADPCM loops and books, raw loops.
 
+### The crashes, and what caused them
+
+All three came from the decomp relying on the N64's memory layout or byte order, or from
+code GCC treats as undefined:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| main thread stuck in `texLoadFromDisplayList` for 20 s, then "SH4 exception when blocked" | the global image table (`oddtextures.c`) is segment 2 on the N64: the game adds its copy's address to segment offsets; our symbols are absolute addresses, so it walked random memory. It also read commands byte by byte in N64 order | the table used in place (`globalbank_rdram_offset = 0`); display list byte reads at `k ^ 3` (`image.c`, `bg.c`, `lightfixture.c`) |
+| silent reboots (a jump to 0 runs the BIOS) | `texLoad` read `g_Textures` entries as raw memory in N64 layout (`word & 0xFFFFFF`), but the table is compiled in C with GCC's little-endian bitfield layout: wrong ROM offsets, a `romCopy` past a stack buffer, a smashed return address | those reads go through the fields (`.dataoffset`, `.hitTexture`) in `image.c`, `chrprop.c`, `propobj.c` |
+| (latent) | `&ptr_texture_alloc_start` used as a whole `struct texpool`: on the N64 the next variables were its fields | real storage (`dc_texpool_storage`, aliased in `dc_syms.ld`) |
+| (latent) | `validationGroupCursors[-3] = groups;` (`initpathtablelinks.c`), an IDO stack-layout trick: GCC turns the out-of-bounds write into `abort()` | dropped; `abort()` now prints its caller and stops instead of rebooting |
+
+Also:
+- **Shim fixes:**
+  - `osSetIntMask` has no shared state now: the previous mask comes back from the calling
+    thread's own SR;
+  - a thread whose function returns is forgotten.
+- **GCC flags against optimizations that assume well-defined code:** `-fwrapv`,
+  `-fno-aggressive-loop-optimizations`, `-fno-isolate-erroneous-paths-dereference`,
+  `-fno-delete-null-pointer-checks`.
+
+### Debugging aids
+
+- **`DC_TRACE=1 dc/build.sh`:** `-finstrument-functions` on the game; `dc/src/dc_trace.c`.
+  - Prints each function's first call (`> fn from site`).
+  - Prints every call from a chosen function on (`sTraceAllFrom`).
+  - Every frame, prints the last function each thread entered (`L tid fn site`).
+  - Decode the addresses with `sh-elf-addr2line -f -e build/dc/ge007.elf`.
+- **`DC_THREAD_REPORT=1`** (`vi.c`): each game thread's saved PC, PR and stack pointer every
+  second, with a `!` if the stack pointer is outside its stack.
+- **`dc_log` writes straight to the debug port** (`dbgio`): stdio's buffer delayed lines
+  and lost the last ones at a crash.
+
 ### Status
 
-The boot works:
-- KOS starts and the ROM is found and read from the GD-ROM (header `80371240`);
-- the game's 6 threads start: main 3, idle 1, rmon 0, scheduler 2, audio 5, controllers 4;
-- the 60 Hz retrace arrives;
-- the scheduler sends RSP tasks, so far only audio tasks (type 2), no graphics yet.
+The game boots and runs stably, 60 s and more, no crash:
+- its threads, the 60 Hz retrace and audio tasks to the RSP;
+- the main thread loads the stage and decompresses textures from the ROM on the GD-ROM.
 
-After about 20 s (1200 retraces) Flycast stops on "SH4 exception when blocked": an
-exception while the CPU blocks them (`SR.BL`), i.e. inside an interrupt handler or a
-context switch. Next: find where:
-- try without the audio thread;
-- check the thread stacks (64 KB);
-- see where the main thread is (no graphics task yet).
+No graphics task yet: next, find what the main thread waits for.
+
+Points to check:
+- `gunfire.c:800` writes `((f32 *) stackpad2)[-8]`, another stack-layout trick (sets a local
+  through another's address);
+- `initpathtablelinks.c` keeps another GCC trap (now visible through `abort()`);
+- other raw reads of structures compiled in C with bitfields (`image_entry`-like) or of N64
+  data.

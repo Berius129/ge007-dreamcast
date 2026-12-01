@@ -213,6 +213,104 @@ def music(text, path):
                     path)
 
 
+def gfx_byte_reads(text, path, patterns):
+    """The game reads display list commands byte by byte (N64 order: byte 0 = the command).
+    A Gfx here is two native u32 words, so N64 byte k is at k ^ 3 on the little-endian SH-4.
+    patterns: regexes with one group, the constant index."""
+    if "/* dc: N64 byte order */" in text:
+        return text
+    n = 0
+    for pat in patterns:
+        text, k = re.subn(pat, lambda m: m.group(0)[:m.start(1) - m.start(0)] + str(int(m.group(1)) ^ 3)
+                          + m.group(0)[m.end(1) - m.start(0):], text)
+        n += k
+    if n == 0:
+        raise SystemExit(f"fixups: {path}: no display list byte reads found")
+    return "/* dc: N64 byte order */\n" + text
+
+
+@fix("src/game/image.c")
+def image(text, path):
+    # texLoadFromDisplayList: the command (byte 0) and the 0xABCD mark (bytes 4, 5)
+    return gfx_byte_reads(text, path, [r"\bbytes\[(\d)\]"])
+
+
+@fix("src/game/bg.c")
+def bg_bytes(text, path):
+    text = text.replace("(*((u8 *) gdl))", "(((u8 *) gdl)[0])")
+    return gfx_byte_reads(text, path, [r"\(\(u8 \*\) gdl\)\[(\d)\]",
+                                       r"\(\(u8 \*\)\(\(Gfx\*\)point\)\)\[(\d)\]"])
+
+
+@fix("src/game/lightfixture.c")
+def lightfixture_bytes(text, path):
+    return gfx_byte_reads(text, path, [r"\(\(u8\*\)gfx\)\[(\d)\]"])
+
+
+@fix("src/game/image_bank.c")
+def image_bank(text, path):
+    # The global image table (assets/oddtextures.c: display lists and image entries) is a
+    # segment on the N64: copied from ROM, its symbols are offsets in segment 2, and the game
+    # adds the copy's address (globalbank_rdram_offset). Here it is compiled in C, already
+    # native, and its symbols are addresses: no copy, both bases 0 (segment 2 at 0 too, which
+    # leaves the absolute addresses as they are for the display list interpreter).
+    old = """    pGlobalimagetable = mempAllocBytesInBank(size + 0x1000, MEMPOOL_STAGE);
+    pGlobalimagetable = ((u32)pGlobalimagetable + 0xFFFU) & 0xFFFFF000;
+
+    romCopy(pGlobalimagetable, &_GlobalimagetableSegmentRomStart, size);
+
+    globalbank_rdram_offset = (u32)pGlobalimagetable + 0xFE000000;"""
+    new = """    pGlobalimagetable = 0; /* dc: the compiled table, used in place */
+    globalbank_rdram_offset = 0;"""
+    return sub_once(text, old, new, path)
+
+
+@fix("src/game/image.c")
+def image_texpool(text, path):
+    # The game takes &ptr_texture_alloc_start as a whole struct texpool (start, end,
+    # leftpos, rightpos): on the N64 the variables declared after it were those fields.
+    # Here the symbol names real storage for the four (the others are not used by name):
+    # dc/ld/dc_syms.ld sets ptr_texture_alloc_start to dc_texpool_storage.
+    return sub_once(text, "struct texpool *ptr_texture_alloc_start;\n",
+                    "struct texpool dc_texpool_storage __attribute__((aligned(8))); /* dc */\n", path)
+
+
+@fix("src/game/initpathtablelinks.c")
+def initpathtablelinks(text, path):
+    # "validationGroupCursors[-3] = groups;" writes outside a one-element local array, a
+    # trick that matches IDO's stack layout (it lands in another local's slot). GCC turns the
+    # out-of-bounds write into a trap (abort: a silent reboot on KOS). validationGroup was
+    # just set to groups: the write is dropped. TO CHECK against the N64 code.
+    return sub_once(text, "validationGroupCursors[-3] = groups;",
+                    "/* dc: validationGroupCursors[-3] = groups; (IDO stack layout trick) */", path)
+
+
+# g_Textures (struct image_entry, bitfields: hitSound:4 hitTexture:4 dataoffset:24, then
+# four 4-bit flags) is compiled in C, so GCC lays the bitfields out from the low bit up. The
+# game also reads entries as raw memory in N64 layout: the word & 0xFFFFFF for dataoffset,
+# byte 0 & 0xF for hitTexture. Those reads go through the fields instead.
+@fix("src/game/image.c")
+def image_textures(text, path):
+    text = sub_once(text, "thisoffset = *((s32*)&g_Textures[g_TexNumToLoad]) & 0xFFFFFF;",
+                    "thisoffset = g_Textures[g_TexNumToLoad].dataoffset; /* dc */", path)
+    return sub_once(text,
+                    "nextoffset = (*((s32 *) (&g_Textures[g_TexNumToLoad + 1]))) & ((unsigned long) 0xFFFFFF);",
+                    "nextoffset = g_Textures[g_TexNumToLoad + 1].dataoffset; /* dc */", path)
+
+
+@fix("src/game/chrprop.c")
+def chrprop_textures(text, path):
+    text = sub_once(text, "((u8 *) (&g_Textures[bghit.texturenum]))[0] & 0xf",
+                    "g_Textures[bghit.texturenum].hitTexture", path)
+    text = text.replace("(0xf & ((u8 *) g_Textures)[besttexture * 8])", "g_Textures[besttexture].hitTexture")
+    return text.replace("(((u8 *) g_Textures)[besttexture * 8] & 0xf)", "g_Textures[besttexture].hitTexture")
+
+
+@fix("src/game/propobj.c")
+def propobj_textures(text, path):
+    return sub_once(text, "((u8 *)&g_Textures[texturenum])[0] & 0x0f", "g_Textures[texturenum].hitTexture", path)
+
+
 def main():
     root = sys.argv[1]
     for path, fn in FIXES:
