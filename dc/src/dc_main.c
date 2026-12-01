@@ -48,6 +48,10 @@ int dc_arena_guard_check(u32 *value) {
     return -1;
 }
 
+/* Debug: a word the tracer watches (dc_trace.c, DC_TRACE_WATCH_PTR) */
+volatile u32 *dc_watch_ptr;
+u32 dc_watch_expect;
+
 extern OSThread mainThread;
 void mainproc(void *args);
 
@@ -125,6 +129,62 @@ u32 tlbRandomGetNext(void) {
    and stop here */
 void abort(void) {
     dbgio_printf("abort() called from %08x\n", (unsigned int) __builtin_return_address(0));
+    {
+        /* Debug: the GD-ROM bus semaphore KOS asserted on, and the watched word */
+        extern semaphore_t _g1_ata_sem;
+        extern semaphore_t *dc_vi_retrace_sem(void);
+        semaphore_t *r = dc_vi_retrace_sem();
+
+        dbgio_printf("  sRetrace at %08x: initialized %08x count %08x\n", (unsigned int) r,
+                     (unsigned int) r->initialized, (unsigned int) r->count);
+        if (irq_inside_int()) {
+            /* The thread the interrupt stopped: where it was, and its stack's return
+               addresses into code (the callers) */
+            kthread_t *t = thd_get_current();
+
+            if (t != NULL) {
+                const u32 *sp = (const u32 *) t->context.r[15];
+                int k, n = 0;
+
+                dbgio_printf("  interrupted tid %d pc %08x pr %08x sp %08x\n", (int) t->tid,
+                             (unsigned int) t->context.pc, (unsigned int) t->context.pr, (unsigned int) sp);
+                for (k = 0; k < 256 && n < 12; k++) {
+                    if (sp[k] >= 0x8C010000 && sp[k] < 0x8C200000) {
+                        dbgio_printf("  stack+%d: %08x\n", k * 4, (unsigned int) sp[k]);
+                        n++;
+                    }
+                }
+            }
+        }
+        {
+            /* The extent of the run of 0xFFFFFFFF words around it */
+            const u32 *lo = (const u32 *) r, *hi = (const u32 *) r;
+
+            while ((u32) lo > 0x8C010000 && lo[-1] == 0xFFFFFFFF) {
+                lo--;
+            }
+            while ((u32) hi < 0x8CFFFFF0 && *hi == 0xFFFFFFFF) {
+                hi++;
+            }
+            dbgio_printf("  0xFFFFFFFF run: %08x-%08x (%u bytes)\n", (unsigned int) lo, (unsigned int) hi,
+                         (unsigned int) ((u32) hi - (u32) lo));
+        }
+        {
+            const u32 *w = (const u32 *) r - 16;
+            int k;
+
+            for (k = 0; k < 48; k += 8) {
+                dbgio_printf("  %08x: %08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned int) &w[k],
+                             (unsigned int) w[k], (unsigned int) w[k + 1], (unsigned int) w[k + 2],
+                             (unsigned int) w[k + 3], (unsigned int) w[k + 4], (unsigned int) w[k + 5],
+                             (unsigned int) w[k + 6], (unsigned int) w[k + 7]);
+            }
+        }
+
+        dbgio_printf("  _g1_ata_sem at %08x: initialized %d count %d; watch %08x = %08x\n",
+                     (unsigned int) &_g1_ata_sem, _g1_ata_sem.initialized, _g1_ata_sem.count,
+                     (unsigned int) dc_watch_ptr, dc_watch_ptr != NULL ? (unsigned int) *dc_watch_ptr : 0);
+    }
     if (irq_inside_int()) {
         /* inside an interrupt (a failed assert there): no sleeping, just stop */
         irq_disable();

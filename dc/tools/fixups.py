@@ -373,6 +373,22 @@ def music_huft(text, path):
     return text.replace("    struct huft hlist;\n", "    struct huft hlist[1440 + 32]; /* dc: was one entry */\n")
 
 
+@fix("src/game/rle.c")
+def rle(text, path):
+    # The RLE images come from ROM big-endian: their width and height (two u16 at the start)
+    # were read as native u16, swapped on the SH-4, so w * h exploded and rle_expand_8bit
+    # filled ~2 MB with 0xFF past the game's memory (KOS's semaphores and stacks included).
+    # Read in the data's byte order instead.
+    if "/* dc: big-endian header */" in text:
+        return text
+    n = text.count("*(u16 *)&src[0]") + text.count("*(u16 *)&src[2]")
+    if n == 0:
+        raise SystemExit("fixups: src/game/rle.c: header reads not found")
+    text = text.replace("*(u16 *)&src[0]", "(u16) ((src[0] << 8) | src[1])")
+    text = text.replace("*(u16 *)&src[2]", "(u16) ((src[2] << 8) | src[3])")
+    return "/* dc: big-endian header */\n" + text
+
+
 def main():
     root = sys.argv[1]
     for path, fn in FIXES:

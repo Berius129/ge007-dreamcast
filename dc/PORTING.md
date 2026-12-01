@@ -231,14 +231,30 @@ More debugging aids:
 - **`DC_MQ_DEBUG=1`:** the first send to, and block on, each message queue.
 - **`DC_CFLAGS`:** passes such flags to the port's C.
 
+### The 18-second assert: an RLE fill of 2 MB
+
+`sem_signal` asserted in the vblank interrupt on the VI shim's semaphore, which held
+`0xFFFFFFFF`. It was one stray fill, about 1.9 MB of `0xFF`: from 132 KB below the end of the
+game's arena, through its guard, the ROM cache and the thread stacks, into `cfb_16`.
+
+The interrupted thread's saved context (printed by `abort()`) named it: `rle_expand_8bit`,
+called by `sub_GAME_7F008DE4` on the `unknown2` block from ROM. `rle.c` read each image's
+width and height as native `u16` from big-endian data, so `w * h` exploded. Fix: the three
+RLE readers take the header in the data's byte order.
+
+`abort()` now reports what is useful after a crash in an interrupt:
+- the interrupted thread's PC, PR and stack return addresses;
+- the semaphores involved;
+- the extent of a `0xFFFFFFFF` fill.
+
 ### Status
 
-- **What runs:** about 900 graphics tasks: the main loop builds and submits frames (nothing is
-  drawn yet, the display list interpreter is phase 3).
-- **Where it stops:** at retrace ~1080 (18 s, deterministic), the VI shim's retrace semaphore
-  (`sRetrace`, `vi.c`) is found overwritten: `sem_signal` asserts in the vblank interrupt.
-  Its neighbours are the port's own variables, so it is a stray write, to find with the same
-  watches.
+- **Stable:** the game runs 60 s and more with no crash, panic or assert.
+- **Graphics:** about 900 graphics tasks at 60 a second for the first ~15 s (the title
+  sequence). Nothing is drawn yet: the display list interpreter is phase 3.
+- **Where it stops:** after that the main thread loops in `initializeGunBarrelIntro` (the gun
+  barrel intro) and sends no more frames; audio goes on. Next: find what it waits for there
+  (most likely N64 data read in the wrong byte order again).
 
 Points to check:
 - `gunfire.c:800` writes `((f32 *) stackpad2)[-8]` (a stack-layout trick);

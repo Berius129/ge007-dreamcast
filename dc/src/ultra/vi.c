@@ -25,6 +25,11 @@ static void *sFbCurrent;
 static void *sFbNext;
 static int sViStarted;
 
+/* Debug: the retrace semaphore, for abort() to show */
+semaphore_t *dc_vi_retrace_sem(void) {
+    return &sRetrace;
+}
+
 static void vblank_irq(uint32_t code, void *data) {
     (void) code;
     (void) data;
@@ -110,6 +115,16 @@ void osCreateViManager(OSPri pri) {
     }
     sViStarted = 1;
     sem_init(&sRetrace, 0);
+    {
+        /* Debug (DC_TRACE_WATCH_PTR): who overwrites this semaphore */
+        extern volatile u32 *dc_watch_ptr;
+        extern u32 dc_watch_expect;
+
+        extern semaphore_t _g1_ata_sem;
+
+        dc_watch_expect = 1;
+        dc_watch_ptr = (volatile u32 *) &_g1_ata_sem.initialized;
+    }
     memset(&attr, 0, sizeof(attr));
     attr.create_detached = true;
     attr.stack_size = 16 * 1024;

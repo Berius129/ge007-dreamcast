@@ -6,6 +6,9 @@
  */
 #include "ultra/dc_ultra.h"
 
+#ifndef DC_TRACE_WATCH_PTR
+#define DC_TRACE_WATCH_PTR 0
+#endif
 #ifndef DC_TRACE_WATCH_STACKS
 #define DC_TRACE_WATCH_STACKS 0
 #endif
@@ -56,6 +59,24 @@ void __cyg_profile_func_enter(void *fn, void *site) {
     u32 i;
     kthread_t *self = thd_get_current();
 
+#if DC_TRACE_WATCH_PTR
+    {
+        /* Debug: the first function entered after the watched word (dc_watch_ptr, set by
+           the port where it matters) stops holding dc_watch_expect */
+        extern volatile u32 *dc_watch_ptr;
+        extern u32 dc_watch_expect;
+        static int fired;
+
+        if (!fired && dc_watch_ptr != NULL && *dc_watch_ptr != dc_watch_expect) {
+            fired = 1;
+            dbgio_printf("W ptr %08x = %08x: tid %d now %08x from %08x, before %08x from %08x\n",
+                         (unsigned int) dc_watch_ptr, (unsigned int) *dc_watch_ptr,
+                         self != NULL ? (int) self->tid : -1, (unsigned int) fn, (unsigned int) site,
+                         self != NULL && self->tid < TRACE_TIDS ? (unsigned int) sLastFn[self->tid] : 0,
+                         self != NULL && self->tid < TRACE_TIDS ? (unsigned int) sLastSite[self->tid] : 0);
+        }
+    }
+#endif
 #if DC_TRACE_WATCH_STACKS
     {
         /* Debug: the first function entered after a write into a stack guard zone */
