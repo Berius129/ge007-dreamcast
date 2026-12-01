@@ -140,3 +140,46 @@ Known points to check:
 - the alignment of 8-byte types (sh-elf aligns `double`/`long long` to 4, MIPS to 8) in
   structures read from data;
 - warnings hidden with `-w`, to go through.
+
+## Phase 2: running
+
+### The disc
+
+`dc/make_disc.sh` builds `build/dc/disc/disc.gdi` for Flycast:
+- **IP.BIN:** from KOS's `makeip`, built without libpng (`dc/tools/build_makeip.sh`: its
+  logo module replaced, the port uses no logo).
+- **The image:** `dc/tools/mkgdi.py` is our own ISO 9660 writer (no `mkisofs` needed). Track 3
+  at LBA 45000 holds IP.BIN, `1ST_READ.BIN` (the ELF as a binary) and the user's ROM as
+  `GE007.Z64`.
+
+KOS's `/cd` only mounts the low-density area (track 1). So `pi.c` reads the ROM from the
+high-density area itself: it takes the high-density TOC, finds `GE007.Z64` in track 3's
+root directory, and reads its sectors with a 512 KB cache (16 chunks of 32 KB, LRU).
+`/cd` and `/pc` (dcload) remain as fallbacks.
+
+Testing: Flycast 2.7 (`toolchain/flycast`, downloaded from its releases) with its HLE BIOS
+(reios: no Sega BIOS needed) and `-config config:Debug.SerialConsoleEnabled=yes`, which
+prints the debug output (KOS's `printf`). Flycast now and then fails while starting itself
+("Verify Failed ... driver.cpp"): launch it again.
+
+### Data from ROM made native (dc/src/dc_endian.c, alBnkfNew)
+
+- **The music sequence table** (`music.c`): its count and entries, after each read.
+- **The sound banks** (`.ctl`): `alBnkfNew` relocates the offsets as libultra's does and
+  converts the whole tree once each: banks, instruments, sounds, envelopes, wave tables,
+  ADPCM loops and books, raw loops.
+
+### Status
+
+The boot works:
+- KOS starts and the ROM is found and read from the GD-ROM (header `80371240`);
+- the game's 6 threads start: main 3, idle 1, rmon 0, scheduler 2, audio 5, controllers 4;
+- the 60 Hz retrace arrives;
+- the scheduler sends RSP tasks, so far only audio tasks (type 2), no graphics yet.
+
+After about 20 s (1200 retraces) Flycast stops on "SH4 exception when blocked": an
+exception while the CPU blocks them (`SR.BL`), i.e. inside an interrupt handler or a
+context switch. Next: find where:
+- try without the audio thread;
+- check the thread stacks (64 KB);
+- see where the main thread is (no graphics task yet).

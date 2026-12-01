@@ -198,6 +198,21 @@ def str_c(text, path):
             + "#endif\n" + text[end:])
 
 
+@fix("src/music.c")
+def music(text, path):
+    # The sequence table comes from ROM big-endian: native after each of its two reads
+    # (dc/src/dc_endian.c). The sound banks are converted by alBnkfNew (dc/src/ultra/audio.c).
+    text = sub_once(text, "romCopy(g_musicDataTable, (void *)tblSegmentRomStartAddress, size);",
+                    "romCopy(g_musicDataTable, (void *)tblSegmentRomStartAddress, size); "
+                    "{ extern void dc_swap_seq_bank(void *, int); dc_swap_seq_bank(g_musicDataTable, 0); }",
+                    path)
+    return sub_once(text,
+                    "romCopy(g_musicDataTable, (void *)tblSegmentRomStartAddress, ALIGN16_a(tblSegmentSize));",
+                    "romCopy(g_musicDataTable, (void *)tblSegmentRomStartAddress, ALIGN16_a(tblSegmentSize)); "
+                    "{ extern void dc_swap_seq_bank(void *, int); dc_swap_seq_bank(g_musicDataTable, 1); }",
+                    path)
+
+
 def main():
     root = sys.argv[1]
     for path, fn in FIXES:

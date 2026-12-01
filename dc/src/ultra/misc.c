@@ -53,6 +53,11 @@ void osSpTaskLoad(OSTask *task) {
 }
 
 void osSpTaskStartGo(OSTask *task) {
+    static u32 n;
+
+    if (++n <= 3 || n % 300 == 0) {
+        dc_log("sp: task %u type %d\n", (unsigned int) n, task != NULL ? (int) task->t.type : -1);
+    }
     dc_post_event(OS_EVENT_SP);
     if (task != NULL && task->t.type == M_GFXTASK) {
         dc_post_event(OS_EVENT_DP);

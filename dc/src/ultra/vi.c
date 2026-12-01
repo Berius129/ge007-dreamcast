@@ -30,6 +30,9 @@ static void *vi_thread(void *param) {
     for (;;) {
         sem_wait(&sRetrace);
         count++;
+        if (count <= 3 || count % 300 == 0) {
+            dc_log("vi: retrace %u\n", (unsigned int) count);
+        }
         if (sViMq != NULL && count % sViEvery == 0) {
             osSendMesg(sViMq, sViMsg, OS_MESG_NOBLOCK);
         }

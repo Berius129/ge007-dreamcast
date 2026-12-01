@@ -89,6 +89,7 @@ void osStartThread(OSThread *t) {
     attr.prio = kos_prio(t->priority);
     attr.label = "n64";
     t->state = OS_STATE_RUNNABLE;
+    dc_log("thread %d start (pri %d -> kos %d)\n", (int) t->id, (int) t->priority, (int) attr.prio);
     sThreads[i].kt = thd_create_ex(&attr, thread_start, (void *) i);
 }
 

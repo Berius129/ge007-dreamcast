@@ -73,9 +73,150 @@ Acmd *alAudioFrame(Acmd *cmdList, s32 *cmdLen, s16 *outBuf, s32 outLen) {
     return cmdList;
 }
 
+/* ---- Sound banks (.ctl): libultra's alBnkfNew turns the file's offsets into pointers; here
+   it also makes the big-endian data native. Envelopes, key maps and the like can be shared
+   between sounds, so every structure is converted once (a set of those already done). ---- */
+
+#define SEEN_SLOTS 8192
+static void *sSeen[SEEN_SLOTS];
+
+/* TRUE if p was converted already; otherwise records it */
+static int seen(void *p) {
+    u32 h = ((u32) p >> 2) * 2654435761u;
+    u32 i;
+
+    for (i = 0; i < SEEN_SLOTS; i++) {
+        void **slot = &sSeen[(h + i) % SEEN_SLOTS];
+
+        if (*slot == p) {
+            return 1;
+        }
+        if (*slot == NULL) {
+            *slot = p;
+            return 0;
+        }
+    }
+    dc_log("alBnkfNew: too many structures\n");
+    return 1;
+}
+
+static u16 sw16(u16 v) {
+    return __builtin_bswap16(v);
+}
+
+static u32 sw32(u32 v) {
+    return __builtin_bswap32(v);
+}
+
+/* A big-endian offset into the file, as a pointer (0 stays NULL) */
+#define RELOC(field, base) ((field) = (void *) ((field) != NULL ? (u8 *) (base) + sw32((u32) (field)) : NULL))
+
+static void fix_wavetable(ALWaveTable *w, ALBankFile *f, u8 *table) {
+    if (w == NULL || seen(w)) {
+        return;
+    }
+    /* The samples' offset is into the .tbl: a ROM address, as the game DMAs them */
+    w->base = table + sw32((u32) w->base);
+    w->len = (s32) sw32((u32) w->len);
+    if (w->type == AL_ADPCM_WAVE) {
+        ALADPCMloop *loop;
+        ALADPCMBook *book;
+
+        RELOC(w->waveInfo.adpcmWave.loop, f);
+        RELOC(w->waveInfo.adpcmWave.book, f);
+        loop = w->waveInfo.adpcmWave.loop;
+        book = w->waveInfo.adpcmWave.book;
+        if (loop != NULL && !seen(loop)) {
+            int k;
+
+            loop->start = sw32(loop->start);
+            loop->end = sw32(loop->end);
+            loop->count = sw32(loop->count);
+            for (k = 0; k < 16; k++) {
+                loop->state[k] = (s16) sw16((u16) loop->state[k]);
+            }
+        }
+        if (book != NULL && !seen(book)) {
+            s32 k, n;
+
+            book->order = (s32) sw32((u32) book->order);
+            book->npredictors = (s32) sw32((u32) book->npredictors);
+            n = book->order * book->npredictors * 8;
+            for (k = 0; k < n; k++) {
+                book->book[k] = (s16) sw16((u16) book->book[k]);
+            }
+        }
+    } else if (w->type == AL_RAW16_WAVE) {
+        ALRawLoop *loop;
+
+        RELOC(w->waveInfo.rawWave.loop, f);
+        loop = w->waveInfo.rawWave.loop;
+        if (loop != NULL && !seen(loop)) {
+            loop->start = sw32(loop->start);
+            loop->end = sw32(loop->end);
+            loop->count = sw32(loop->count);
+        }
+    }
+    w->flags = 1; /* converted, as libultra marks it */
+}
+
+static void fix_sound(ALSound *s, ALBankFile *f, u8 *table) {
+    if (s == NULL || seen(s)) {
+        return;
+    }
+    RELOC(s->envelope, f);
+    RELOC(s->keyMap, f); /* bytes only */
+    RELOC(s->wavetable, f);
+    if (s->envelope != NULL && !seen(s->envelope)) {
+        s->envelope->attackTime = (ALMicroTime) sw32((u32) s->envelope->attackTime);
+        s->envelope->decayTime = (ALMicroTime) sw32((u32) s->envelope->decayTime);
+        s->envelope->releaseTime = (ALMicroTime) sw32((u32) s->envelope->releaseTime);
+    }
+    fix_wavetable(s->wavetable, f, table);
+    s->flags = 1;
+}
+
+static void fix_instrument(ALInstrument *inst, ALBankFile *f, u8 *table) {
+    s32 i;
+
+    if (inst == NULL || seen(inst)) {
+        return;
+    }
+    inst->bendRange = (s16) sw16((u16) inst->bendRange);
+    inst->soundCount = (s16) sw16((u16) inst->soundCount);
+    for (i = 0; i < inst->soundCount; i++) {
+        RELOC(inst->soundArray[i], f);
+        fix_sound(inst->soundArray[i], f, table);
+    }
+    inst->flags = 1;
+}
+
 void alBnkfNew(ALBankFile *f, u8 *table) {
-    (void) f;
-    (void) table;
+    s32 b, i;
+
+    if (seen(f)) {
+        return;
+    }
+    f->revision = (s16) sw16((u16) f->revision);
+    f->bankCount = (s16) sw16((u16) f->bankCount);
+    for (b = 0; b < f->bankCount; b++) {
+        ALBank *bank;
+
+        RELOC(f->bankArray[b], f);
+        bank = f->bankArray[b];
+        if (bank == NULL || seen(bank)) {
+            continue;
+        }
+        bank->instCount = (s16) sw16((u16) bank->instCount);
+        bank->sampleRate = (s32) sw32((u32) bank->sampleRate);
+        RELOC(bank->percussion, f);
+        fix_instrument(bank->percussion, f, table);
+        for (i = 0; i < bank->instCount; i++) {
+            RELOC(bank->instArray[i], f);
+            fix_instrument(bank->instArray[i], f, table);
+        }
+        bank->flags = 1;
+    }
 }
 
 /* Events never come due */

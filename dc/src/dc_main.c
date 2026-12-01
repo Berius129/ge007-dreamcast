@@ -27,6 +27,12 @@ int main(int argc, char **argv) {
     (void) argv;
     dc_log("ge007-dreamcast\n");
     osInitialize();
+    {
+        u32 w = 0;
+
+        osPiReadIo(0, &w);
+        dc_log("ROM header %08x (80371240 expected)\n", (unsigned int) w);
+    }
     osCreateThread(&mainThread, MAIN_THREAD_ID, mainproc, NULL, NULL, MAIN_THREAD_PRIORITY);
     osStartThread(&mainThread);
     for (;;) {
