@@ -79,14 +79,36 @@ from `__BYTE_ORDER__`: little-endian.
   AI depend on the exact sequence).
 - `math_sincos.s` is libultra's `sinf`/`cosf`: the C library's.
 
+### libultra on KallistiOS (dc/src/ultra)
+
+| File | What |
+|---|---|
+| `thread.c` | N64 threads → KOS threads (priorities mapped, inverted scale); message queues keep the N64 fields (the game reads them), one mutex + condition variable; events (`osSetEventMesg`); `osSetIntMask(OS_IM_NONE)` disables interrupts (as on the N64, it stops preemption); `osGetCount`/`osGetTime` at the N64's 46.875 MHz; timers as threads |
+| `pi.c` | the cartridge: the user's ROM on the disc (`/cd/GE007.Z64`, or `/pc/` through dcload), read at the offsets the game asks for; `osPiStartDma` is done at once and posts its message |
+| `vi.c` | the retrace message from the Dreamcast's vblank (interrupt → semaphore → thread, sending blocks); frame buffers only recorded |
+| `cont.c` | pads through maple (provisional mapping in the file); EEPROM 4 Kbit in RAM (VMU later); no Controller Pak |
+| `gu.c` | the matrix helpers from the standard formulas; `Mtx` written as native words (16.16, integer halves then fractions). `guAlignF` **to check** |
+| `audio.c` | the audio library silent (no voices, no events), with a real heap and link lists; AI with no output |
+| `misc.c` | caches and TLB do nothing; RSP/RDP tasks "done" at once (SP/DP events); FPU control register; crash handler internals |
+
+Compiled by `dc/shim_cc.sh` (KOS/newlib headers first, the decomp's after; libultra's
+`bcopy`/`bcmp`/`bzero` declarations renamed in the shim, newlib's are the ones linked).
+
 ### Status
 
-`dc/trial_compile.sh`: **171/171** C files (`src`, `src/game`, `src/inflate`, assets in C)
-compile (warnings hidden with `-w` for now).
+`dc/trial_compile.sh`: **171/171** C files compile; the shim's 7 files compile.
 
-Undefined symbols left when linking them, with the ROM symbols and the RNG: ~200
-- ~120 **libultra** (`os*`, `gu*`, `al*`): the KOS shim, next;
-- ~40 **segment symbols** (`__*SegmentRomStart/End`): the port's link;
-- ~20 **libgcc/libc** (`__divdi3`, `memcpy`, `sinf`…): resolved by linking newlib/libgcc;
-- 14 **demo recordings** (`ramrom_*`): ROM symbols too;
-- the rest: RSP microcode symbols, TLB, `getra`, `jump_decompressfile` (N64 boot), stubs.
+Undefined symbols left (111), about half of them KOS/newlib/libgcc (`thd_*`, `sem_*`,
+`fs_*`, `maple_*`, `memcpy`, `sinf`, `__divdi3`…), resolved by the link. The rest:
+- ~38 **segment symbols** (`__*SegmentRomStart/Start/End`): each use to look at. Data the
+  port has compiled in C (animations, fonts, logo) must not be loaded again from the ROM,
+  where it is big-endian;
+- 14 **demo recordings** (`ramrom_*`): ROM offsets too;
+- RSP microcode symbols (`gsp3D*`, `aspMain*`, `rspboot*`), N64 boot and TLB
+  (`jump_decompressfile`, `initTLBPrepareContext`, `tlbRandomGetNext`…);
+- `sins`/`coss`, `_Printf` (`libultrare/libc/xprintf.c`), `unknown2`.
+
+Next:
+- go through the segment symbols one by one;
+- write `main` for the Dreamcast (`osInitialize`, then the thread running `mainproc`);
+- the first link with KOS.

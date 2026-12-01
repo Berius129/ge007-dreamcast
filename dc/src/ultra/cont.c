@@ -1,0 +1,188 @@
+/*
+ * ge007-dreamcast: controllers (SI), the save EEPROM and the Controller Pak.
+ *
+ * Dreamcast pads through KOS's maple driver, as N64 pads. Provisional mapping:
+ *   stick -> stick (scaled to the N64's +-80)      A -> A        B -> B
+ *   right trigger -> Z (fire)   left trigger -> R (aim)   X -> L   Start -> Start
+ *   D-pad -> C buttons (look / strafe)            Y -> D-pad up
+ * The EEPROM (4 Kbit, the game's saves) is kept in RAM for now: the VMU comes later.
+ * No Controller Pak.
+ */
+#include "dc_ultra.h"
+
+#define MAXPADS 4
+
+static OSContPad sPads[MAXPADS];
+
+static s8 stick(int v) {
+    v = v * 80 / 128;
+    if (v > -6 && v < 6) {
+        v = 0; /* the Dreamcast stick rests a little off centre */
+    }
+    return (s8) (v < -80 ? -80 : v > 80 ? 80 : v);
+}
+
+static void read_pads(void) {
+    int n;
+
+    for (n = 0; n < MAXPADS; n++) {
+        maple_device_t *dev = maple_enum_type(n, MAPLE_FUNC_CONTROLLER);
+        cont_state_t *st = dev != NULL ? (cont_state_t *) maple_dev_status(dev) : NULL;
+        OSContPad *p = &sPads[n];
+        u16 b = 0;
+
+        if (st == NULL) {
+            memset(p, 0, sizeof(*p));
+            p->errno = CONT_NO_RESPONSE_ERROR;
+            continue;
+        }
+        if (st->buttons & CONT_A) b |= A_BUTTON;
+        if (st->buttons & CONT_B) b |= B_BUTTON;
+        if (st->buttons & CONT_X) b |= L_TRIG;
+        if (st->buttons & CONT_Y) b |= U_JPAD;
+        if (st->buttons & CONT_START) b |= START_BUTTON;
+        if (st->buttons & CONT_DPAD_UP) b |= U_CBUTTONS;
+        if (st->buttons & CONT_DPAD_DOWN) b |= D_CBUTTONS;
+        if (st->buttons & CONT_DPAD_LEFT) b |= L_CBUTTONS;
+        if (st->buttons & CONT_DPAD_RIGHT) b |= R_CBUTTONS;
+        if (st->rtrig > 128) b |= Z_TRIG;
+        if (st->ltrig > 128) b |= R_TRIG;
+        p->button = b;
+        p->stick_x = stick(st->joyx);
+        p->stick_y = stick(-st->joyy); /* the N64's y is up */
+        p->errno = 0;
+    }
+}
+
+static void fill_status(u8 *bitpattern, OSContStatus *data) {
+    u8 bits = 0;
+    int n;
+
+    for (n = 0; n < MAXPADS; n++) {
+        const int present = maple_enum_type(n, MAPLE_FUNC_CONTROLLER) != NULL;
+
+        if (data != NULL) {
+            data[n].type = present ? CONT_TYPE_NORMAL : 0;
+            data[n].status = 0;
+            data[n].errno = present ? 0 : CONT_NO_RESPONSE_ERROR;
+        }
+        if (present) {
+            bits |= 1 << n;
+        }
+    }
+    if (bitpattern != NULL) {
+        *bitpattern = bits;
+    }
+}
+
+static OSContStatus sStatus[MAXPADS];
+
+s32 osContInit(OSMesgQueue *mq, u8 *bitpattern, OSContStatus *data) {
+    (void) mq;
+    fill_status(bitpattern, data);
+    return 0;
+}
+
+/* The SI "transfer" is done at once: the completion message goes to mq */
+s32 osContStartQuery(OSMesgQueue *mq) {
+    fill_status(NULL, sStatus);
+    osSendMesg(mq, NULL, OS_MESG_NOBLOCK);
+    return 0;
+}
+
+void osContGetQuery(OSContStatus *data) {
+    memcpy(data, sStatus, sizeof(sStatus));
+}
+
+s32 osContStartReadData(OSMesgQueue *mq) {
+    read_pads();
+    osSendMesg(mq, NULL, OS_MESG_NOBLOCK);
+    return 0;
+}
+
+void osContGetReadData(OSContPad *data) {
+    memcpy(data, sPads, sizeof(sPads));
+}
+
+/* ---- EEPROM: 4 Kbit = 64 blocks of 8 bytes ---- */
+
+static u8 sEeprom[EEPROM_MAXBLOCKS * EEPROM_BLOCK_SIZE];
+
+s32 osEepromProbe(OSMesgQueue *mq) {
+    (void) mq;
+    return EEPROM_TYPE_4K;
+}
+
+s32 osEepromLongRead(OSMesgQueue *mq, u8 address, u8 *buffer, int nbytes) {
+    (void) mq;
+    if (address * EEPROM_BLOCK_SIZE + nbytes > (int) sizeof(sEeprom)) {
+        return -1;
+    }
+    memcpy(buffer, &sEeprom[address * EEPROM_BLOCK_SIZE], nbytes);
+    return 0;
+}
+
+s32 osEepromLongWrite(OSMesgQueue *mq, u8 address, u8 *buffer, int nbytes) {
+    (void) mq;
+    if (address * EEPROM_BLOCK_SIZE + nbytes > (int) sizeof(sEeprom)) {
+        return -1;
+    }
+    memcpy(&sEeprom[address * EEPROM_BLOCK_SIZE], buffer, nbytes);
+    return 0;
+}
+
+s32 osEepromRead(OSMesgQueue *mq, u8 address, u8 *buffer) {
+    return osEepromLongRead(mq, address, buffer, EEPROM_BLOCK_SIZE);
+}
+
+s32 osEepromWrite(OSMesgQueue *mq, u8 address, u8 *buffer) {
+    return osEepromLongWrite(mq, address, buffer, EEPROM_BLOCK_SIZE);
+}
+
+/* ---- Controller Pak: none ---- */
+
+s32 osPfsInit(OSMesgQueue *mq, OSPfs *pfs, int channel) {
+    (void) mq;
+    (void) pfs;
+    (void) channel;
+    return PFS_ERR_NOPACK;
+}
+
+/* libultra internals the game's own Controller Pak code calls */
+u8 __osContLastCmd;
+/* The PIF's RAM (OSPifRam: 15 command words and a status word) */
+u32 __osPfsPifRam[16] __attribute__((aligned(16)));
+
+void __osSiGetAccess(void) {
+}
+
+void __osSiRelAccess(void) {
+}
+
+s32 __osSiRawStartDma(s32 direction, void *dramAddr) {
+    (void) direction;
+    (void) dramAddr;
+    return 0;
+}
+
+u8 __osContAddressCrc(u16 addr) {
+    (void) addr;
+    return 0;
+}
+
+s32 __osContRamRead(OSMesgQueue *mq, int channel, u16 address, u8 *buffer) {
+    (void) mq;
+    (void) channel;
+    (void) address;
+    (void) buffer;
+    return PFS_ERR_NOPACK;
+}
+
+s32 __osContRamWrite(OSMesgQueue *mq, int channel, u16 address, u8 *buffer, int force) {
+    (void) mq;
+    (void) channel;
+    (void) address;
+    (void) buffer;
+    (void) force;
+    return PFS_ERR_NOPACK;
+}
