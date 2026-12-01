@@ -94,21 +94,49 @@ from `__BYTE_ORDER__`: little-endian.
 Compiled by `dc/shim_cc.sh` (KOS/newlib headers first, the decomp's after; libultra's
 `bcopy`/`bcmp`/`bzero` declarations renamed in the shim, newlib's are the ones linked).
 
-### Status
+### Segments and the link
 
-`dc/trial_compile.sh`: **171/171** C files compile; the shim's 7 files compile.
+- `gen_romsyms.py` also gives every other segment the game copies from ROM its US ROM
+  offset: fonts, animations, Rare logo, image table, images, sound banks, demo recordings
+  (`ramrom_*`), `unknown2`. Every use takes the size as `End - Start`, so `Start` = 0 and
+  `End` = the size. **All data loaded with `romCopy` arrives as in the N64's memory
+  (big-endian)**; conversion happens in one place per data type when it loads (phase 2/3).
+  The assets compiled in C serve only what the code reads directly by symbol (e.g.
+  `dlBasicGeometry`).
+- The game's memory: a 4 MB arena (`dc_main.c`). `_bssSegmentEnd` points at it (boss.c
+  hands memory out from there), and a fixup in `tlb_manage.c` ends the N64's TLB area at its
+  end. The Dreamcast's P1 is `0x80000000 + physical`, like MIPS KSEG0, so the game's
+  `PHYS_TO_K0`/`K0_TO_PHYS` round-trip correctly.
+- `dc/ld/dc_syms.ld`: the remaining symbols from the N64 link (code segment for the crash
+  handler, microcode, boot and TLB as 0).
+- More fixups:
+  - `xldtob.c`/`xprintf.c`: a double's 16-bit halves in little-endian order;
+  - `xstdio.h`: `_Printf` with `char *`;
+  - `str.c`: newlib's `strtol`;
+  - `tlb_manage.c`: the end of the arena.
 
-Undefined symbols left (111), about half of them KOS/newlib/libgcc (`thd_*`, `sem_*`,
-`fs_*`, `maple_*`, `memcpy`, `sinf`, `__divdi3`…), resolved by the link. The rest:
-- ~38 **segment symbols** (`__*SegmentRomStart/Start/End`): each use to look at. Data the
-  port has compiled in C (animations, fonts, logo) must not be loaded again from the ROM,
-  where it is big-endian;
-- 14 **demo recordings** (`ramrom_*`): ROM offsets too;
-- RSP microcode symbols (`gsp3D*`, `aspMain*`, `rspboot*`), N64 boot and TLB
-  (`jump_decompressfile`, `initTLBPrepareContext`, `tlbRandomGetNext`…);
-- `sins`/`coss`, `_Printf` (`libultrare/libc/xprintf.c`), `unknown2`.
+### Status: phase 1 done
 
-Next:
-- go through the segment symbols one by one;
-- write `main` for the Dreamcast (`osInitialize`, then the thread running `mainproc`);
-- the first link with KOS.
+`dc/build.sh` builds `build/dc/ge007.elf` from scratch: the 174 C files of the game (plus
+libultra's printf core), the port's C, and the link with KallistiOS. **No undefined
+symbols.**
+
+| | Size |
+|---|---|
+| Code | 930 KB |
+| Data | 235 KB |
+| BSS (4 MB arena included) | 4.7 MB |
+| **Total** | **~6 MB of the 16 MB** |
+
+Phase 2 (running):
+- a disc image with the ELF and the ROM (needs `makeip`, i.e. libpng), or the ELF in an
+  emulator with the ROM reachable;
+- seeing the boot run up to `mainproc` and its threads, with debug output;
+- converting the loaded data (big-endian) per type.
+
+Known points to check:
+- `CCTVRecord.lookpad`;
+- `guAlignF`;
+- the alignment of 8-byte types (sh-elf aligns `double`/`long long` to 4, MIPS to 8) in
+  structures read from data;
+- warnings hidden with `-w`, to go through.

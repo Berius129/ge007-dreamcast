@@ -18,7 +18,7 @@ cd "$MIRROR"
 DEFS="-DVERSION_US -DLANG_US -DREFRESH_NTSC -DLEFTOVERDEBUG -DLEFTOVERSPECTRUM -DBUGFIX_R0 -DTARGET_DC"
 # platform_info.h's endianness test, answered for the SH-4 (little-endian)
 DEFS="$DEFS -D__BYTE_ORDER__=1234 -D__ORDER_LITTLE_ENDIAN__=1234 -D__ORDER_BIG_ENDIAN__=4321"
-INC="-I $ROOT/dc/include -I . -I include -I include/PR -I src -I src/game -I src/inflate"
+INC="-I $ROOT/dc/include -I . -I include -I include/PR -I src -I src/game -I src/inflate -I src/libultra"
 PPFLAGS="-E -Xcpluscomm -woff 609,649,709,712,807,838,763"
 FLAGS="-ml -m4-single -O1 -std=gnu89 -funsigned-char -fpermissive -fms-extensions -fno-strict-aliasing -w"
 if [ $# -eq 0 ]; then

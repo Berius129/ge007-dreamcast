@@ -149,6 +149,55 @@ def ob(text, path):
     return sub_once(text, "s32 fileGetIndex(u8 *resname)", "s32 fileGetIndex(char *resname)", path)
 
 
+@fix("src/tlb_manage.c")
+def tlb_manage(text, path):
+    # The game's memory ends where the N64 kept its TLB-mapped code pages (below the boot
+    # stack). Here: the end of the port's arena (dc/src/dc_main.c), which _bssSegmentEnd starts.
+    old = ("g_tlbmanageTlbAllocatedBlock = (u8(*)[TLB_BLOCK_SIZE]) (((u32)&sp_boot & ~(PAGE_SIZE - 1)) "
+           "- (MAPPING_TABLE_COUNT * PAGE_SIZE));")
+    new = ("{ extern u8 *const dc_game_arena_end; "
+           "g_tlbmanageTlbAllocatedBlock = (u8(*)[TLB_BLOCK_SIZE]) dc_game_arena_end; }")
+    return sub_once(text, old, new, path)
+
+
+@fix("src/libultra/libc/xldtob.c")
+def xldtob(text, path):
+    # A double's 16-bit halves, most significant first (_D0 holds the sign and exponent):
+    # big-endian indices on the N64, reversed on the little-endian SH-4
+    for k, le in ((0, 3), (1, 2), (2, 1), (3, 0)):
+        text = re.sub(rf"#define _D{k} {k}\b", f"#define _D{k} {le}", text)
+    return text
+
+
+@fix("src/libultrare/libc/xprintf.c")
+def xprintf(text, path):
+    # LDSIGN: the sign is in the double's most significant half, the last one little-endian
+    return sub_once(text, "#define LDSIGN(x) (((unsigned short *)&(x))[0] & 0x8000)",
+                    "#define LDSIGN(x) (((unsigned short *)&(x))[3] & 0x8000)", path)
+
+
+@fix("src/libultra/libc/xstdio.h")
+def xstdio(text, path):
+    # _Printf is declared with u8 * and defined (libultrare/libc/xprintf.c) with char *: one
+    # type, the definition's (callers passing u8 * only differ in signedness)
+    return sub_once(text, "int _Printf(outfun prout, u8 *arg, const u8 *fmt, va_list args);",
+                    "int _Printf(outfun prout, char *arg, const char *fmt, va_list args);", path)
+
+
+@fix("src/str.c")
+def str_c(text, path):
+    # The game's strtol (standard behaviour) clashes with newlib's, which the link pulls in
+    # for a symbol of the same object: newlib's serves both
+    if "#ifndef TARGET_DC /* newlib's strtol */" in text:
+        return text
+    start = text.find("long int strtol(const char *str, char **endptr, int base) {")
+    if start < 0:
+        raise SystemExit("fixups: src/str.c: strtol not found")
+    end = text.find("\n}\n", start) + 3
+    return (text[:start] + "#ifndef TARGET_DC /* newlib's strtol */\n" + text[start:end]
+            + "#endif\n" + text[end:])
+
+
 def main():
     root = sys.argv[1]
     for path, fn in FIXES:
