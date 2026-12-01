@@ -12,9 +12,9 @@ the target CPU (here the SH-4), and its N64 display lists are translated for the
 
 ## Status
 
-Phase 1: the decomp's C code compiling for the SH-4. The environment is ready: GCC 15.2 for
-the SH-4 and KallistiOS build from `toolchain/build-dc.sh` (without libpng/libjpeg, KOS's
-`makeip`, `kmgenc` and `dcbumpgen` are left out: only needed for CDI images and some tools).
+Phase 1 in progress: all 162 of the game's C files compile for the SH-4 (IDO's preprocessor,
+then GCC), next come the assets, a libultra shim and the first link. See
+[dc/PORTING.md](dc/PORTING.md).
 
 - [x] Phase 0 – environment (decomp submodule, asset extraction, SH-4 toolchain + KallistiOS)
 - [ ] Phase 1 – the decomp's C code compiling for the SH-4 (libultra shim, stubs)
