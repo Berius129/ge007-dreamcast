@@ -1,0 +1,20 @@
+# Copyrighted material: never commit
+*.z64
+*.n64
+*.v64
+*.bin
+*.zip
+*.cdi
+*.gdi
+*.iso
+
+# Toolchain builds (toolchain/build-dc.sh)
+toolchain/kos/
+toolchain/dc/
+toolchain/build.log
+toolchain/environ.sh
+
+# Build outputs and logs
+build/
+extract.log
+.DS_Store

@@ -1,0 +1,4 @@
+[submodule "ge007"]
+	path = ge007
+	url = https://github.com/n64decomp/007.git
+	ignore = untracked
