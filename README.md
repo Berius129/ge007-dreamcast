@@ -12,9 +12,11 @@ the target CPU (here the SH-4), and its N64 display lists are translated for the
 
 ## Status
 
-Phase 0: environment.
+Phase 1: the decomp's C code compiling for the SH-4. The environment is ready: GCC 15.2 for
+the SH-4 and KallistiOS build from `toolchain/build-dc.sh` (without libpng/libjpeg, KOS's
+`makeip`, `kmgenc` and `dcbumpgen` are left out: only needed for CDI images and some tools).
 
-- [ ] Phase 0 – environment (decomp submodule, asset extraction, SH-4 toolchain + KallistiOS)
+- [x] Phase 0 – environment (decomp submodule, asset extraction, SH-4 toolchain + KallistiOS)
 - [ ] Phase 1 – the decomp's C code compiling for the SH-4 (libultra shim, stubs)
 - [ ] Phase 2 – game logic running on the Dreamcast (boot, a level loaded, debug text)
 - [ ] Phase 3 – F3DEX display lists on the PowerVR2 (textures, fog, translucency)

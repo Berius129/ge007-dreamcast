@@ -35,22 +35,33 @@ EOF
 fi
 
 # 1. The compiler, into toolchain/dc/sh-elf (not /opt)
-cd "$KOS/utils/kos-chain"
-sed -e "s|^toolchain_path=.*|toolchain_path=$DC/sh-elf|" \
-    -e "s|^makejobs=.*|makejobs=$JOBS|" \
-    -e "s|^#force_downloader=.*|force_downloader=curl|" \
-    Makefile.dreamcast.cfg > Makefile.cfg
-make
+# (skipped once built: its last stage installs libstdc++)
+if [ ! -f "$DC/sh-elf/sh-elf/lib/libstdc++.a" ]; then
+    cd "$KOS/utils/kos-chain"
+    sed -e "s|^toolchain_path=.*|toolchain_path=$DC/sh-elf|" \
+        -e "s|^makejobs=.*|makejobs=$JOBS|" \
+        -e "s|^#force_downloader=.*|force_downloader=curl|" \
+        Makefile.dreamcast.cfg > Makefile.cfg
+    make
+fi
 
 # 2. KallistiOS, built with it
 sed -e "s|^export KOS_BASE=.*|export KOS_BASE=\"$KOS\"|" \
     -e "s|^export KOS_CC_BASE=.*|export KOS_CC_BASE=\"$DC/sh-elf\"|" \
     -e "s|^export DC_TOOLS_BASE=.*|export DC_TOOLS_BASE=\"$DC/bin\"|" \
     "$KOS/doc/environ.sh.sample" > "$HERE/environ.sh"
+# KOS's environment scripts read variables they may leave unset (KOS_SUBARCH)
+set +u
 # shellcheck disable=SC1091
 source "$HERE/environ.sh"
+set -u
 cd "$KOS"
-make -j"$JOBS"
+# Host tools: kmgenc, dcbumpgen and makeip need libjpeg/libpng, so without them they are left
+# out (makeip makes the disc's IP.BIN: only needed for CDI images, not to run an .elf)
+make -C utils -k -j"$JOBS" || echo "AVISO: algunas utilidades no se compilaron (faltan libjpeg/libpng)"
+# The Dreamcast libraries: these must build
+make -C kernel -j"$JOBS"
+make -C addons -j"$JOBS"
 
 echo
 echo "Listo. Antes de compilar: source toolchain/environ.sh"
