@@ -57,21 +57,36 @@ from `__BYTE_ORDER__`: little-endian.
 | `bg.c` | `specialportalarray`: structs with an initialized flexible member, walked as bytes up to `&g_BgCurrentRoom` (its N64 neighbour) | a flat byte array, walked up to its own end |
 | `ob.c` | `fileGetIndex(u8 *)` vs `(char *)` in `ob.h` | the header's type |
 
+### Assets
+
+- **obseg files** (models `C…Z`/`P…Z`/`G…Z`, levels `bg_*_seg`, text `L…E/J`, setups,
+  stan): the game copies them from ROM with `romCopy`, at the address in
+  `file_resource_table` (`hw_address`), and takes a file's size as the distance to the next
+  one. They stay where they are: `dc/tools/gen_romsyms.py` turns every symbol `ob_seg.s`
+  would place into an absolute symbol equal to the file's offset in the US ROM (from
+  `scripts/filelist.u.csv`, plus `end_<name>`), 1431 symbols. On the Dreamcast, `romCopy`
+  will read the user's ROM on the disc at those offsets. (The `L…P` text banks are PAL only.)
+- **Assets in C** (`animationtable_*`, `font_*`, `oddtextures`, `rarewarelogo`,
+  `assets/font/*.c`): compiled by GCC like the game, so their data is already in the
+  SH-4's byte order. All 9 compile.
+- Loaded files are still big-endian N64 data: converting them after decompression, per
+  structure type (models, rooms, setups), is phase 2/3 work.
+
+### The game's assembly
+
+- `random.s`, `chrObjRandom.s` → `dc/src/dc_random.c`: the same 64-bit generator in C,
+  checked against a literal transcription of the MIPS shifts over 1,000,000 steps (demos and
+  AI depend on the exact sequence).
+- `math_sincos.s` is libultra's `sinf`/`cosf`: the C library's.
+
 ### Status
 
-`dc/trial_compile.sh`: **162/162** C files in `src`, `src/game` and `src/inflate` compile
-(warnings hidden with `-w` for now).
+`dc/trial_compile.sh`: **171/171** C files (`src`, `src/game`, `src/inflate`, assets in C)
+compile (warnings hidden with `-w` for now).
 
-Undefined symbols left when linking them (~1000):
-- ~575 **assets**: models (`C…Z`, `P…Z`, `G…Z`), animations (`ANIM_DATA_*`), text banks
-  (`L…E/J`), obseg;
-- ~120 **libultra** (`os*`, `gu*`, `al*`): to be replaced by a KOS shim;
-- ~25 **linker segment symbols**;
-- the rest: the game's assembly (`math_sincos.s`, `random.s`, `getra.s`…), RSP microcode,
-  data.
-
-Next:
-- the assets as C/objects;
-- the libultra shim;
-- C versions of the game's assembly;
-- a first link with KOS.
+Undefined symbols left when linking them, with the ROM symbols and the RNG: ~200
+- ~120 **libultra** (`os*`, `gu*`, `al*`): the KOS shim, next;
+- ~40 **segment symbols** (`__*SegmentRomStart/End`): the port's link;
+- ~20 **libgcc/libc** (`__divdi3`, `memcpy`, `sinf`…): resolved by linking newlib/libgcc;
+- 14 **demo recordings** (`ramrom_*`): ROM symbols too;
+- the rest: RSP microcode symbols, TLB, `getra`, `jump_decompressfile` (N64 boot), stubs.
