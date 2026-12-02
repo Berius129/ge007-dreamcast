@@ -414,6 +414,16 @@ def model_anim_descriptors(text, path):
     return "extern unsigned short dc_be16(const void *);\n" + text
 
 
+@fix("src/game/objecthandler_2.c")
+def objecthandler_2(text, path):
+    # Model files come from ROM big-endian: made native (dc/src/gfx/dc_model.c) before the
+    # game computes its tables and turns the offsets into pointers
+    return sub_once(text, "    objheader->Switches = (struct ModelNode **)filedata;",
+                    "    { extern void dc_swap_model(void *, s32, s32); "
+                    "dc_swap_model(filedata, objheader->numSwitches, objheader->numtextures); }\n"
+                    "    objheader->Switches = (struct ModelNode **)filedata;", path)
+
+
 def main():
     root = sys.argv[1]
     for path, fn in FIXES:
