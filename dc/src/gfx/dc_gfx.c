@@ -11,13 +11,20 @@
  * matrix stack, the 16-vertex buffer transformed to clip space, the viewport, texture
  * coordinates scaled at vertex load (G_TEXTURE). The RDP's texture state (images, tiles,
  * TMEM loads, palettes) picks each triangle's texture (dc_tex.c), modulated by the vertex
- * colour. Triangles go to the opaque list with depth 1/w. So far: flat grey under lighting,
- * triangles behind the eye dropped rather than clipped, no translucency.
+ * colour. Lighting and texture generation as F3D does them; the combiner's first cycle
+ * picks the colour source.
+ *
+ * The PowerVR takes its opaque, punch-through and translucent polygons as three lists, each
+ * sent whole: triangles are buffered per list while the display list is walked (the RDP
+ * render mode picks the list), and sent in that order at the end of the frame. 2D: texture
+ * rectangles (G_TEXRECT) and fill rectangles become screen-space quads. Triangles behind the
+ * eye are still dropped rather than clipped.
  */
 #include "../ultra/dc_ultra.h"
 #include <dc/pvr.h>
 #include "dc_tex.h"
 #include <math.h>
+#include <malloc.h>
 
 /* Fast3D opcodes */
 #define F3D_MTX 0x01
@@ -32,6 +39,11 @@
 #define F3D_POPMTX 0xBD
 #define F3D_TRI1 0xBF
 #define F3D_TEXTURE 0xBB
+#define F3D_SETOTHERMODE_L 0xB9
+#define F3D_SETOTHERMODE_H 0xBA
+#define F3D_RDPHALF_2 0xB3
+#define F3D_RDPHALF_CONT 0xB2
+#define RDP_TEXRECT 0xE4
 #define RDP_LOADTLUT 0xF0
 #define RDP_SETTILESIZE 0xF2
 #define RDP_LOADBLOCK 0xF3
@@ -49,7 +61,17 @@
 #define MTX_PUSH 0x04
 #define MV_VIEWPORT 0x80
 #define MW_SEGMENT 0x06
+#define GEO_ZBUFFER 0x00000001
 #define GEO_SHADE 0x00000004
+/* Render mode (other mode, low word) */
+#define RM_Z_CMP 0x0010
+#define RM_Z_UPD 0x0020
+#define RM_ZMODE_XLU 0x0800
+#define RM_CVG_X_ALPHA 0x1000
+#define RM_FORCE_BL 0x4000
+#define CYC_COPY 2
+#define CYC_FILL 3
+#define Z_2D 1000.0f /* in front of every 1/w the scene has */
 #define GEO_LIGHTING 0x00020000
 #define GEO_TEXTURE_GEN 0x00040000
 #define MV_LOOKATY 0x82
@@ -66,7 +88,9 @@ enum { SRC_WHITE, SRC_SHADE, SRC_PRIM, SRC_ENV };
 #define DL_DEPTH 18
 #define MTX_DEPTH 16
 #define MAX_CMDS 400000
-#define SCALE 2.0f /* 320x240 -> 640x480 */
+/* N64 pixels to the Dreamcast's 640x480: 640 / the colour image's width (320 or 440...) */
+static float sScale = 2.0f;
+#define SCALE sScale
 
 typedef struct {
     float x, y, z, w; /* clip space */
@@ -87,10 +111,9 @@ static const u16 *sTlut;         /* palette entry 0 (TMEM 256) */
 static const void *sTimg;
 static u8 sTimgFmt, sTimgSiz;
 static u16 sTimgWidth;
+static u32 sTimgRaw; /* debug: the last G_SETTIMG's address word */
 static int sTexOn, sTexTile;
 static float sTexScaleS = 1.0f, sTexScaleT = 1.0f;
-static const void *sHdrKey; /* the texture the last header sent was for (NULL: none) */
-static int sHdrSent;
 static u32 sTexMisses;
 
 static u32 sSegments[16];
@@ -114,11 +137,95 @@ static float sLookX[3] = { 1, 0, 0 }, sLookY[3] = { 0, 1, 0 };
 static int sCombUsesTex = 1, sCombSrc = SRC_SHADE;
 static u32 sTris, sTrisDropped;
 static int sInited;
-static pvr_poly_hdr_t sHdr;
+static u32 sOtherL, sOtherH;
 
-/* A list address as a pointer, or NULL if it does not point into RAM */
+/* The three PowerVR lists, buffered as 32-byte blocks (headers and vertices) */
+enum { L_OP, L_PT, L_TR, L_COUNT };
+static const int sListIds[L_COUNT] = { PVR_LIST_OP_POLY, PVR_LIST_PT_POLY, PVR_LIST_TR_POLY };
+static const int sListCaps[L_COUNT] = { 24576, 8192, 12288 };
+typedef struct {
+    u32 w[8];
+} Blk;
+static Blk *sBlocks[L_COUNT];
+static int sBlockCount[L_COUNT];
+
+/* What a header depends on: a new one is sent when it changes within a list */
+typedef struct {
+    pvr_ptr_t vram; /* NULL: untextured */
+    u32 fmt;
+    u16 w, h;
+    u8 flip, clamp, depthcmp, zwrite;
+} HdrKey;
+static HdrKey sLastKey[L_COUNT];
+static int sLastKeyValid[L_COUNT];
+
+static void emit(int list, const void *blk) {
+    if (sBlockCount[list] < sListCaps[list]) {
+        memcpy(&sBlocks[list][sBlockCount[list]++], blk, 32);
+    }
+}
+
+/* A new header in the list if the state differs from the last one sent there */
+static void emit_header(int list, const HdrKey *k) {
+    pvr_poly_cxt_t cxt;
+    pvr_poly_hdr_t hdr;
+
+    if (sLastKeyValid[list] && memcmp(&sLastKey[list], k, sizeof(*k)) == 0) {
+        return;
+    }
+    if (k->vram != NULL) {
+        pvr_poly_cxt_txr(&cxt, sListIds[list], k->fmt, k->w, k->h, k->vram, PVR_FILTER_BILINEAR);
+        cxt.txr.env = list == L_OP ? PVR_TXRENV_MODULATE : PVR_TXRENV_MODULATEALPHA;
+        cxt.txr.uv_flip = k->flip;
+        cxt.txr.uv_clamp = k->clamp;
+    } else {
+        pvr_poly_cxt_col(&cxt, sListIds[list]);
+    }
+    cxt.gen.culling = PVR_CULLING_NONE;
+    cxt.depth.comparison = k->depthcmp;
+    cxt.depth.write = k->zwrite ? PVR_DEPTHWRITE_ENABLE : PVR_DEPTHWRITE_DISABLE;
+    pvr_poly_compile(&hdr, &cxt);
+    emit(list, &hdr);
+    sLastKey[list] = *k;
+    sLastKeyValid[list] = 1;
+}
+
+/* The list the RDP's render mode puts the next polygons in */
+static int pick_list(void) {
+    if ((sOtherL & RM_ZMODE_XLU) && !(sOtherL & 0x0400)) {
+        return L_TR; /* ZMODE_XLU */
+    }
+    if ((sOtherL & RM_CVG_X_ALPHA) || (sOtherL & 3) == 1) {
+        return L_PT; /* coverage from alpha, or alpha compare: cut-outs */
+    }
+    if ((sOtherL & RM_FORCE_BL) && !(sOtherL & RM_Z_UPD)) {
+        return L_TR; /* blended, not writing depth */
+    }
+    return L_OP;
+}
+
+/* The colour the combiner's source gives (ARGB) */
+static u32 source_argb(u32 shade) {
+    switch (sCombSrc) {
+        case SRC_SHADE:
+            return (sGeoMode & GEO_SHADE) || (sGeoMode & GEO_LIGHTING) ? shade : 0xFFFFFFFF;
+        case SRC_PRIM:
+            return (sPrim << 24) | (sPrim >> 8);
+        case SRC_ENV:
+            return (sEnv << 24) | (sEnv >> 8);
+        default:
+            return 0xFFFFFFFF;
+    }
+}
+
+/* A list address as a pointer, or NULL if it does not point into RAM. Besides pointers and
+   segmented addresses, the game passes physical ones (its K0_TO_PHYS: 0x0C...), the same
+   form as segment 12's: physical when the game set no segment 12 */
 static const void *resolve(u32 addr) {
     if ((addr & 0xFF000000) == 0x8C000000 || (addr & 0xFF000000) == 0xAC000000) {
+        return (const void *) (addr | 0x80000000);
+    }
+    if ((addr & 0xFF000000) == 0x0C000000 && sSegments[12] == 0) {
         return (const void *) (addr | 0x80000000);
     }
     if (addr < 0x10000000) {
@@ -241,15 +348,11 @@ static float shift_factor(u8 shift) {
     return shift <= 10 ? 1.0f / (float) (1 << shift) : (float) (1 << (16 - shift));
 }
 
-/* The header for the triangles that follow: the current texture, or plain colour. Returns
-   the texture (for the UVs), or NULL */
-static const Tile *set_header(DcTex *tex) {
-    const Tile *tile = &sTiles[sTexTile & 7];
+/* The texture of a tile into the header key; FALSE if it cannot be had (then untextured) */
+static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
     DcTexKey key;
-    pvr_poly_cxt_t cxt;
-    pvr_poly_hdr_t hdr;
 
-    if (sTexOn && sCombUsesTex) {
+    {
         memset(&key, 0, sizeof(key));
         key.src = sTmemSrc[tile->tmem & 511];
         key.fmt = tile->fmt;
@@ -267,38 +370,27 @@ static const Tile *set_header(DcTex *tex) {
             key.tlut = sTlut + (tile->siz == 0 ? tile->palette * 16 : 0);
         }
         if (dc_tex_get(&key, tex)) {
-            const void *hk = (const void *) ((u32) tex->vram ^ (tile->cms << 4) ^ (tile->cmt << 6));
-
-            if (!sHdrSent || sHdrKey != hk) {
-                pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, tex->fmt, tex->w, tex->h, tex->vram, PVR_FILTER_BILINEAR);
-                cxt.gen.culling = PVR_CULLING_NONE;
-                cxt.txr.env = PVR_TXRENV_MODULATE;
-                cxt.txr.uv_flip = ((tile->cms & 1) ? PVR_UVFLIP_U : 0) | ((tile->cmt & 1) ? PVR_UVFLIP_V : 0);
-                cxt.txr.uv_clamp = ((tile->cms & 2) ? PVR_UVCLAMP_U : 0) | ((tile->cmt & 2) ? PVR_UVCLAMP_V : 0);
-                pvr_poly_compile(&hdr, &cxt);
-                pvr_prim(&hdr, sizeof(hdr));
-                sHdrKey = hk;
-                sHdrSent = 1;
-            }
-            return tile;
+            hk->vram = tex->vram;
+            hk->fmt = tex->fmt;
+            hk->w = tex->w;
+            hk->h = tex->h;
+            hk->flip = ((tile->cms & 1) ? PVR_UVFLIP_U : 0) | ((tile->cmt & 1) ? PVR_UVFLIP_V : 0);
+            hk->clamp = ((tile->cms & 2) ? PVR_UVCLAMP_U : 0) | ((tile->cmt & 2) ? PVR_UVCLAMP_V : 0);
+            return 1;
         }
         sTexMisses++;
     }
-    if (!sHdrSent || sHdrKey != NULL) {
-        pvr_prim(&sHdr, sizeof(sHdr));
-        sHdrKey = NULL;
-        sHdrSent = 1;
-    }
-    return NULL;
+    return 0;
 }
 
 static void triangle(int a, int b, int c) {
     const Vert *v[3] = { &sVerts[a & 15], &sVerts[b & 15], &sVerts[c & 15] };
     pvr_vertex_t pv;
     DcTex tex;
-    const Tile *tile;
+    const Tile *tile = NULL;
+    HdrKey hk;
     float fs = 1.0f, ft = 1.0f, os = 0.0f, ot = 0.0f, iw2 = 0.0f, ih2 = 0.0f;
-    int k;
+    int k, list;
 
     for (k = 0; k < 3; k++) {
         if (v[k]->w <= 0.01f) {
@@ -307,7 +399,14 @@ static void triangle(int a, int b, int c) {
         }
     }
     sTris++;
-    tile = set_header(&tex);
+    list = pick_list();
+    memset(&hk, 0, sizeof(hk));
+    hk.depthcmp = (sGeoMode & GEO_ZBUFFER) && (sOtherL & RM_Z_CMP) ? PVR_DEPTHCMP_GREATER : PVR_DEPTHCMP_ALWAYS;
+    hk.zwrite = list != L_TR && (sOtherL & RM_Z_UPD);
+    if (sTexOn && sCombUsesTex && tile_texture(&sTiles[sTexTile & 7], &tex, &hk)) {
+        tile = &sTiles[sTexTile & 7];
+    }
+    emit_header(list, &hk);
     if (tile != NULL) {
         fs = shift_factor(tile->shifts);
         ft = shift_factor(tile->shiftt);
@@ -325,23 +424,12 @@ static void triangle(int a, int b, int c) {
         pv.z = iw;
         pv.u = tile != NULL ? (v[k]->s * fs - os) * iw2 : 0.0f;
         pv.v = tile != NULL ? (v[k]->t * ft - ot) * ih2 : 0.0f;
-        switch (sCombSrc) {
-            case SRC_SHADE:
-                pv.argb = (sGeoMode & GEO_SHADE) || (sGeoMode & GEO_LIGHTING) ? v[k]->argb : 0xFFFFFFFF;
-                break;
-            case SRC_PRIM:
-                pv.argb = (sPrim << 24) | (sPrim >> 8);
-                break;
-            case SRC_ENV:
-                pv.argb = (sEnv << 24) | (sEnv >> 8);
-                break;
-            default:
-                pv.argb = 0xFFFFFFFF;
-                break;
+        pv.argb = source_argb(v[k]->argb);
+        if (list == L_OP) {
+            pv.argb |= 0xFF000000;
         }
-        pv.argb |= 0xFF000000; /* opaque list for now */
         pv.oargb = 0;
-        pvr_prim(&pv, sizeof(pv));
+        emit(list, &pv);
     }
 }
 
@@ -350,6 +438,37 @@ static u32 fill_argb(u32 c) {
     const u32 p = c >> 16;
 
     return 0xFF000000 | ((p >> 11 & 31) << 19) | ((p >> 6 & 31) << 11) | ((p >> 1 & 31) << 3);
+}
+
+/* A screen-space quad (N64 pixels): textured from a tile if tile != NULL, else in argb */
+static void quad(float x0, float y0, float x1, float y1, const Tile *tile, float s0, float t0, float s1, float t1,
+                 u32 argb) {
+    const int list = pick_list();
+    HdrKey hk;
+    DcTex tex;
+    pvr_vertex_t pv;
+    int k;
+
+    memset(&hk, 0, sizeof(hk));
+    hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
+    hk.zwrite = 0;
+    if (tile != NULL && !tile_texture(tile, &tex, &hk)) {
+        tile = NULL;
+    }
+    emit_header(list, &hk);
+    for (k = 0; k < 4; k++) {
+        const int right = k & 1, bottom = k >> 1;
+
+        pv.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+        pv.x = (right ? x1 : x0) * SCALE;
+        pv.y = (bottom ? y1 : y0) * SCALE;
+        pv.z = Z_2D;
+        pv.u = tile != NULL ? ((right ? s1 : s0) - tile->uls / 4.0f) / tex.w : 0.0f;
+        pv.v = tile != NULL ? ((bottom ? t1 : t0) - tile->ult / 4.0f) / tex.h : 0.0f;
+        pv.argb = list == L_OP ? (argb | 0xFF000000) : argb;
+        pv.oargb = 0;
+        emit(list, &pv);
+    }
 }
 
 static void walk(const u32 *dl) {
@@ -501,6 +620,7 @@ static void walk(const u32 *dl) {
                 sTexScaleT = (w1 & 0xFFFF) / 65536.0f;
                 break;
             case RDP_SETTIMG:
+                sTimgRaw = w1;
                 sTimg = resolve(w1);
                 sTimgFmt = (w0 >> 21) & 7;
                 sTimgSiz = (w0 >> 19) & 3;
@@ -557,6 +677,49 @@ static void walk(const u32 *dl) {
                 }
                 break;
             }
+            case F3D_SETOTHERMODE_L:
+            case F3D_SETOTHERMODE_H: {
+                const u32 shift = (w0 >> 8) & 0xFF, len = w0 & 0xFF;
+                const u32 mask = (len >= 32 ? 0xFFFFFFFF : ((1u << len) - 1)) << shift;
+                u32 *mode = (w0 >> 24) == F3D_SETOTHERMODE_L ? &sOtherL : &sOtherH;
+
+                *mode = (*mode & ~mask) | (w1 & mask);
+                break;
+            }
+            case RDP_TEXRECT: {
+                /* Followed by RDPHALF_2 (s, t: s10.5) and RDPHALF_CONT (dsdx, dtdy: s5.10) */
+                const float xh = ((w0 >> 12) & 0xFFF) / 4.0f, yh = (w0 & 0xFFF) / 4.0f;
+                const float xl = ((w1 >> 12) & 0xFFF) / 4.0f, yl = (w1 & 0xFFF) / 4.0f;
+                const Tile *tile = &sTiles[(w1 >> 24) & 7];
+                const float s = (s16) (dl[1] >> 16) / 32.0f, t = (s16) (dl[1] & 0xFFFF) / 32.0f;
+                float dsdx = (s16) (dl[3] >> 16) / 1024.0f;
+                const float dtdy = (s16) (dl[3] & 0xFFFF) / 1024.0f;
+                float x1 = xh;
+
+                if (((sOtherH >> 20) & 3) == CYC_COPY) {
+                    dsdx /= 4.0f; /* copy mode steps four texels a pixel; the edge is inclusive */
+                    x1 += 1.0f;
+                }
+                dl += 4;
+                {
+                    static int logged; /* debug: the first texture rectangles */
+
+                    if (logged < 6 && sTris == 0) {
+                        logged++;
+                        dc_log("texrect raw %08x %08x half2 %08x cont %08x, settimg %08x\n", (unsigned int) w0,
+                               (unsigned int) w1, (unsigned int) dl[-3], (unsigned int) dl[-1], (unsigned int) sTimgRaw);
+                        dc_log("texrect %d,%d-%d,%d tile %d fmt %d siz %d tmem %d line %d size %d,%d-%d,%d src %08x "
+                               "timg %08x cyc %d s %d t %d\n",
+                               (int) xl, (int) yl, (int) xh, (int) yh, (int) ((w1 >> 24) & 7), tile->fmt, tile->siz,
+                               tile->tmem, tile->line, tile->uls, tile->ult, tile->lrs, tile->lrt,
+                               (unsigned int) sTmemSrc[tile->tmem & 511], (unsigned int) sTimg,
+                               (int) ((sOtherH >> 20) & 3), (int) s, (int) t);
+                    }
+                }
+                quad(xl, yl, x1, yh, tile, s, t, s + (x1 - xl) * dsdx, t + (yh - yl) * dtdy,
+                     source_argb(0xFFFFFFFF));
+                break;
+            }
             case RDP_SETENVCOLOR:
                 sEnv = w1;
                 break;
@@ -586,18 +749,34 @@ static void walk(const u32 *dl) {
                 break;
             case RDP_SETCIMG:
                 sCimg = w1;
+                if ((w0 & 0xFFF) + 1 >= 160) {
+                    sScale = 640.0f / (float) ((w0 & 0xFFF) + 1);
+                }
                 break;
             case RDP_SETZIMG:
                 sZimg = w1;
                 break;
-            case RDP_FILLRECT:
-                /* A fill of the colour buffer over most of the screen: the background */
-                if (sCimg != sZimg && ((w0 >> 14) & 0x3FF) >= 300) {
+            case RDP_FILLRECT: {
+                /* Over the Z buffer: nothing to draw. A fill of the colour buffer over most of
+                   the screen: the background colour. Otherwise a quad (fill mode: the fill
+                   colour, inclusive edges; else the combiner's colour) */
+                const float x1 = ((w0 >> 12) & 0xFFF) / 4.0f, y1 = (w0 & 0xFFF) / 4.0f;
+                const float x0 = ((w1 >> 12) & 0xFFF) / 4.0f, y0 = (w1 & 0xFFF) / 4.0f;
+                const int fill = ((sOtherH >> 20) & 3) == CYC_FILL;
+
+                if (sCimg == sZimg) {
+                    break;
+                }
+                if (fill && x1 - x0 >= 300.0f && y1 - y0 >= 200.0f) {
                     pvr_set_bg_color(((fill_argb(sFillColor) >> 16) & 0xFF) / 255.0f,
                                      ((fill_argb(sFillColor) >> 8) & 0xFF) / 255.0f,
                                      (fill_argb(sFillColor) & 0xFF) / 255.0f);
+                } else {
+                    quad(x0, y0, x1 + (fill ? 1.0f : 0.0f), y1 + (fill ? 1.0f : 0.0f), NULL, 0, 0, 0, 0,
+                         fill ? fill_argb(sFillColor) : source_argb(0xFFFFFFFF));
                 }
                 break;
+            }
             default:
                 break;
         }
@@ -608,14 +787,21 @@ static void walk(const u32 *dl) {
 void dc_gfx_run_task(OSTask *task) {
     static u32 frame;
     const u32 *dl = resolve((u32) task->t.data_ptr);
+    int l, i;
 
     if (!sInited) {
-        pvr_poly_cxt_t cxt;
+        /* The three polygon lists the renderer uses (no modifier volumes) */
+        pvr_init_params_t params;
 
-        pvr_init_defaults();
-        pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY);
-        cxt.gen.culling = PVR_CULLING_NONE;
-        pvr_poly_compile(&sHdr, &cxt);
+        memset(&params, 0, sizeof(params));
+        params.opb_sizes[PVR_LIST_OP_POLY] = PVR_BINSIZE_16;
+        params.opb_sizes[PVR_LIST_TR_POLY] = PVR_BINSIZE_16;
+        params.opb_sizes[PVR_LIST_PT_POLY] = PVR_BINSIZE_16;
+        params.vertex_buf_size = 1024 * 1024;
+        pvr_init(&params);
+        for (l = 0; l < L_COUNT; l++) {
+            sBlocks[l] = memalign(32, sListCaps[l] * sizeof(Blk));
+        }
         sInited = 1;
     }
     memset(sSegments, 0, sizeof(sSegments));
@@ -628,20 +814,30 @@ void dc_gfx_run_task(OSTask *task) {
     sVpTrans[0] = 160.0f, sVpTrans[1] = 120.0f, sVpTrans[2] = 511.0f;
     sTris = sTrisDropped = 0;
     sTexOn = 0;
-    sHdrSent = 0;
     sTexMisses = 0;
+    for (l = 0; l < L_COUNT; l++) {
+        sBlockCount[l] = 0;
+        sLastKeyValid[l] = 0;
+    }
     dc_tex_new_frame();
+
+    walk(dl);
 
     pvr_wait_ready();
     pvr_scene_begin();
-    pvr_list_begin(PVR_LIST_OP_POLY);
-    walk(dl);
-    pvr_list_finish();
+    for (l = 0; l < L_COUNT; l++) {
+        pvr_list_begin(sListIds[l]);
+        for (i = 0; i < sBlockCount[l]; i++) {
+            pvr_prim(&sBlocks[l][i], 32);
+        }
+        pvr_list_finish();
+    }
     pvr_scene_finish();
 
     frame++;
     if (frame == 30 || frame % 300 == 0) {
-        dc_log("gfx frame %u: %u triangles, %u dropped, %u without their texture\n", (unsigned int) frame,
-               (unsigned int) sTris, (unsigned int) sTrisDropped, (unsigned int) sTexMisses);
+        dc_log("gfx frame %u: %u triangles (%d/%d/%d blocks op/pt/tr), %u dropped, %u without their texture\n",
+               (unsigned int) frame, (unsigned int) sTris, sBlockCount[L_OP], sBlockCount[L_PT], sBlockCount[L_TR],
+               (unsigned int) sTrisDropped, (unsigned int) sTexMisses);
     }
 }
