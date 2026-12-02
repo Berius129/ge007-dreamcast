@@ -443,6 +443,13 @@ Intro sequence and stability:
   whole context (KallistiOS prints only the PC). Note: GCC's soft-gUSA atomics leave a
   small negative value in r15 for a few instructions; a saved context with r15 near
   0xFFFFFFF8 is legitimate.
+- **Level files (`dc/src/dc_level.c`, calls inserted into `bg.c`):** the stand file
+  (clipping tiles: a u16, two bytes left, two halves, then x/y/z/link halves per point; a
+  tile's point count is the top nibble of its tail half, which a fixup reads that way in
+  `stan.c` since GCC puts the first bit field at the bottom); the background file's
+  directory (header, rooms, environment data, portals and their points, up to the first
+  room's data, the same layout in every level); each room's vertices and display lists once
+  decompressed. The level after the credits now loads completely (`lvlStageLoad`).
 
 ### Screenshots
 

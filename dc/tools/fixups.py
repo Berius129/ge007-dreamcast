@@ -301,6 +301,51 @@ def image_texpool(text, path):
                     "struct texpool dc_texpool_storage __attribute__((aligned(8))); /* dc */\n", path)
 
 
+@fix("src/game/bg.c")
+def bg_stan_swap(text, path):
+    # The stand file is big-endian: made native once loaded (dc/src/dc_level.c)
+    line = "    gptr_stan = (s32) _fileNameLoadToBank(levelinfotable[levelentry_index].bg_stan_filename, 2, 0, 4);\n"
+    return sub_once(text, line,
+                    line + "    { extern void dc_swap_stan(void *, s32); extern s32 dc_ob_loaded_size(char *); "
+                    "dc_swap_stan((void *) gptr_stan, "
+                    "dc_ob_loaded_size((char *) levelinfotable[levelentry_index].bg_stan_filename)); } /* dc */\n",
+                    path)
+
+
+@fix("src/game/bg.c")
+def bg_dir_swap(text, path):
+    # The background file's header (16 words read first) and directory are big-endian:
+    # made native as loaded (dc/src/dc_level.c)
+    first = ("    obLoadBGFileBytesAtOffset(levelinfotable[levelentry_index].bg_seg_filename, (u8 *) ptr_bg_data, 0, 0x40);\n")
+    text = sub_once(text, first, first + "    { extern void dc_swap_bg_header(void *); dc_swap_bg_header((void *) ptr_bg_data); } /* dc */\n",
+                    path)
+    whole = ("    obLoadBGFileBytesAtOffset(levelinfotable[levelentry_index].bg_seg_filename, (u8 *) ptr_bg_data, 0, size);\n")
+    return sub_once(text, whole, whole + "    { extern void dc_swap_bg_dir(void *, s32); dc_swap_bg_dir((void *) ptr_bg_data, size); } /* dc */\n",
+                    path)
+
+
+@fix("src/game/bg.c")
+def bg_room_swap(text, path):
+    # A room's vertices and display lists are big-endian: made native once decompressed
+    # (dc/src/dc_level.c), before the game reads them
+    vtx = "    result = bgDecompress(dst + (len - alignedsize), dst);\n"
+    text = sub_once(text, vtx, vtx + "    { extern void dc_swap_bg_vtx(void *, s32); dc_swap_bg_vtx(dst, result); } /* dc */\n", path)
+    gdl = "    expanded_size = bgDecompress(scratch, dst);\n"
+    mark = "dc_swap_bg_gdl(dst, expanded_size);"
+    if mark not in text:
+        if text.count(gdl) != 2:
+            raise SystemExit(f"fixups: {path}: expected two room display list loads")
+        text = text.replace(gdl, gdl + "    { extern void dc_swap_bg_gdl(void *, s32); " + mark + " } /* dc */\n")
+    return text
+
+
+@fix("src/game/stan.c")
+def stan_point_count(text, path):
+    # A tile's point count is the top nibble of its tail half on the N64 (MIPS bit fields
+    # start at the top); GCC here puts the first bit field at the bottom
+    return text.replace("tail.hdrTail.pointCount", "tail.half >> 12")
+
+
 @fix("src/game/initpathtablelinks.c")
 def initpathtablelinks(text, path):
     # "validationGroupCursors[-3] = groups;" writes outside a one-element local array, a
