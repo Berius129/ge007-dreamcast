@@ -454,6 +454,9 @@ Intro sequence and stability:
   the one 4-word record it is given; on the N64 the caller's padding after the record took
   the rest, here the saved return address was zeroed and the return went to address 0 (the
   boot ROM: Flycast restarts, no exception). A fixup clears one record.
+- **Near-plane clipping:** a triangle crossing w = 0.01 is clipped there (Sutherland-Hodgman
+  on that one plane: position, texture coordinates and colour interpolated), leaving 3 or 4
+  vertices sent as one strip; only triangles wholly behind the eye are dropped.
 - **`dc_log` is serialised:** KallistiOS's serial writer turns the port off for good when it
   waits too long for room in the FIFO, which two threads writing at once can cause (logs
   that stopped mid-run while the game went on).

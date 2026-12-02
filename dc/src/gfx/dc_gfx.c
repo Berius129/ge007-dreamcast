@@ -145,7 +145,7 @@ static int sCombUsesTex = 1, sCombSrc = SRC_SHADE;
 static u32 sCombW0, sCombW1; /* the last G_SETCOMBINE */
 static int sCombShade = 1, sCombPrim, sCombEnv;
 static u32 sCombKey = 0xFFFFFFFF; /* what the evaluation was made for */
-static u32 sTris, sTrisDropped, sTrisCulled;
+static u32 sTris, sTrisDropped, sTrisCulled, sTrisClipped;
 static int sInited;
 static u32 sOtherL, sOtherH;
 
@@ -586,8 +586,34 @@ static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
     return 0;
 }
 
-static void triangle(int a, int b, int c) {
-    const Vert *v[3] = { &sVerts[a & 15], &sVerts[b & 15], &sVerts[c & 15] };
+/* The near plane in clip space: what is closer is clipped away (the RSP clips at w > 0 too,
+   against its near plane) */
+#define NEAR_W 0.01f
+
+/* a + (b - a) * f, for a clipped vertex: position, texture coordinates and each colour channel */
+static void vert_lerp(Vert *out, const Vert *a, const Vert *b, float f) {
+    u32 argb = 0;
+    int sh;
+
+    out->x = a->x + (b->x - a->x) * f;
+    out->y = a->y + (b->y - a->y) * f;
+    out->z = a->z + (b->z - a->z) * f;
+    out->w = a->w + (b->w - a->w) * f;
+    out->s = a->s + (b->s - a->s) * f;
+    out->t = a->t + (b->t - a->t) * f;
+    for (sh = 0; sh < 32; sh += 8) {
+        const float ca = (float) ((a->argb >> sh) & 0xFF), cb = (float) ((b->argb >> sh) & 0xFF);
+        int c = (int) (ca + (cb - ca) * f + 0.5f);
+
+        argb |= (u32) (c < 0 ? 0 : c > 255 ? 255 : c) << sh;
+    }
+    out->argb = argb;
+}
+
+/* A convex polygon of 3 or 4 vertices, all in front of the eye: culled as the RSP culls its
+   triangle (the winding does not change by clipping), then drawn as one strip */
+static void draw_poly(const Vert *const *v, int n) {
+    static const int sStrip[4] = { 0, 1, 3, 2 }; /* a quad p0 p1 p2 p3 as a strip */
     pvr_vertex_t pv;
     DcTex tex;
     const Tile *tile = NULL;
@@ -595,12 +621,6 @@ static void triangle(int a, int b, int c) {
     float fs = 1.0f, ft = 1.0f, os = 0.0f, ot = 0.0f, iw2 = 0.0f, ih2 = 0.0f;
     int k, list;
 
-    for (k = 0; k < 3; k++) {
-        if (v[k]->w <= 0.01f) {
-            sTrisDropped++; /* behind the eye: no clipping yet */
-            return;
-        }
-    }
     if (sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) {
         /* Face culling as the RSP does it, on the screen-space winding */
         float sx[3], sy[3], area;
@@ -635,16 +655,17 @@ static void triangle(int a, int b, int c) {
         iw2 = 1.0f / tex.w;
         ih2 = 1.0f / tex.h;
     }
-    for (k = 0; k < 3; k++) {
-        const float iw = 1.0f / v[k]->w;
+    for (k = 0; k < n; k++) {
+        const Vert *p = v[n == 4 ? sStrip[k] : k];
+        const float iw = 1.0f / p->w;
 
-        pv.flags = k == 2 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-        pv.x = (v[k]->x * iw * sVpScale[0] + sVpTrans[0]) * SCALE;
-        pv.y = (-v[k]->y * iw * sVpScale[1] + sVpTrans[1]) * SCALE;
+        pv.flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+        pv.x = (p->x * iw * sVpScale[0] + sVpTrans[0]) * SCALE;
+        pv.y = (-p->y * iw * sVpScale[1] + sVpTrans[1]) * SCALE;
         pv.z = iw;
-        pv.u = tile != NULL ? (v[k]->s * fs - os) * iw2 : 0.0f;
-        pv.v = tile != NULL ? (v[k]->t * ft - ot) * ih2 : 0.0f;
-        pv.argb = source_argb(v[k]->argb);
+        pv.u = tile != NULL ? (p->s * fs - os) * iw2 : 0.0f;
+        pv.v = tile != NULL ? (p->t * ft - ot) * ih2 : 0.0f;
+        pv.argb = source_argb(p->argb);
         if (list == L_OP) {
             pv.argb |= 0xFF000000;
         } else if (sAlphaScale != 1.0f) {
@@ -653,6 +674,44 @@ static void triangle(int a, int b, int c) {
         pv.oargb = 0;
         emit(list, &pv);
     }
+}
+
+/* A triangle of the vertex buffer. One crossing the near plane is clipped there
+   (Sutherland-Hodgman on that one plane: 3 or 4 vertices left, or none) */
+static void triangle(int a, int b, int c) {
+    const Vert *v[3] = { &sVerts[a & 15], &sVerts[b & 15], &sVerts[c & 15] };
+    Vert clipped[4];
+    const Vert *out[4];
+    int k, n = 0, behind = 0;
+
+    for (k = 0; k < 3; k++) {
+        behind += v[k]->w < NEAR_W;
+    }
+    if (behind == 0) {
+        draw_poly(v, 3);
+        return;
+    }
+    if (behind == 3) {
+        sTrisDropped++; /* wholly behind the eye */
+        return;
+    }
+    for (k = 0; k < 3; k++) {
+        const Vert *cur = v[k], *next = v[(k + 1) % 3];
+        const int cin = cur->w >= NEAR_W, nin = next->w >= NEAR_W;
+
+        if (cin) {
+            clipped[n] = *cur;
+            out[n] = &clipped[n];
+            n++;
+        }
+        if (cin != nin) {
+            vert_lerp(&clipped[n], cur, next, (NEAR_W - cur->w) / (next->w - cur->w));
+            out[n] = &clipped[n];
+            n++;
+        }
+    }
+    sTrisClipped++;
+    draw_poly(out, n);
 }
 
 /* A fill colour (two RGBA5551 pixels) as ARGB8888 */
@@ -1115,7 +1174,7 @@ void dc_gfx_run_task(OSTask *task) {
     sGeoMode = 0;
     sVpScale[0] = 160.0f, sVpScale[1] = 120.0f, sVpScale[2] = 511.0f;
     sVpTrans[0] = 160.0f, sVpTrans[1] = 120.0f, sVpTrans[2] = 511.0f;
-    sTris = sTrisDropped = sTrisCulled = 0;
+    sTris = sTrisDropped = sTrisCulled = sTrisClipped = 0;
     sTexOn = 0;
     sTexMisses = 0;
     memset(sTlutSrc, 0, sizeof(sTlutSrc));
@@ -1143,8 +1202,10 @@ void dc_gfx_run_task(OSTask *task) {
 
     frame++;
     if (frame == 30 || frame % 120 == 0) {
-        dc_log("gfx frame %u: %u triangles (%d/%d/%d blocks op/pt/tr), %u dropped, %u culled, %u without their texture\n",
+        dc_log("gfx frame %u: %u triangles (%d/%d/%d blocks op/pt/tr), %u clipped, %u dropped, %u culled, %u without "
+               "their texture\n",
                (unsigned int) frame, (unsigned int) sTris, sBlockCount[L_OP], sBlockCount[L_PT], sBlockCount[L_TR],
-               (unsigned int) sTrisDropped, (unsigned int) sTrisCulled, (unsigned int) sTexMisses);
+               (unsigned int) sTrisClipped, (unsigned int) sTrisDropped, (unsigned int) sTrisCulled,
+               (unsigned int) sTexMisses);
     }
 }
