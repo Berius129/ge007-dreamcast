@@ -424,6 +424,14 @@ Intro sequence and stability:
 - **Console log:** `run_and_shoot.sh` runs Flycast under a pseudo-terminal
   (`dc/tools/shots/pty_log.py`), so nothing is lost in its buffer when the machine stops.
 
+- **Texel layout per load:** the sampler reads odd rows with the halves of each 64-bit word
+  swapped; `LOADBLOCK` swaps word *i* while loading when `(i * dxt >> 11) & 1`; `LOADTILE`
+  loads rows as they are. `dc_tex.c` follows that per texel (`texel_offset`), for every
+  source, instead of guessing which textures the game pre-swapped.
+- **Dynamic textures:** textures outside the program's data, model files and the texture
+  pool (e.g. the blood animation, decoded each frame into dynamic memory at the same
+  addresses) are checked by content once a frame and converted again when they change.
+
 ### Screenshots
 
 `dc/tools/shots/run_and_shoot.sh <seconds> <dir> <second>...` runs the disc in Flycast and

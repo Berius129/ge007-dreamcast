@@ -112,6 +112,7 @@ typedef struct {
 static Tile sTiles[8];
 static const void *sTmemSrc[512]; /* what each TMEM address was loaded from */
 static u16 sTmemStride[512];     /* LOADTILE: texels between the source's rows (0: the tile's line) */
+static u16 sTmemDxt[512];        /* LOADBLOCK's dxt, + 0x8000 (0: LOADTILE) */
 static const u16 *sTlut;         /* palette entry 0 (TMEM 256), set by the last load */
 static const u16 *sTlutSrc[256]; /* where each palette entry (TMEM 256 + i) was loaded from */
 static const void *sTimg;
@@ -543,6 +544,8 @@ static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
     {
         memset(&key, 0, sizeof(key));
         key.src = sTmemSrc[tile->tmem & 511];
+        key.block = sTmemDxt[tile->tmem & 511] >> 15;
+        key.dxt = sTmemDxt[tile->tmem & 511] & 0xFFF;
         key.fmt = tile->fmt;
         key.siz = tile->siz;
         key.w = ((tile->lrs - tile->uls) >> 2) + 1;
@@ -965,6 +968,7 @@ static void walk(const u32 *dl) {
 
                 sTmemSrc[tmem] = sTimg;
                 sTmemStride[tmem] = 0;
+                sTmemDxt[tmem] = 0x8000 | (w1 & 0xFFF);
                 break;
             }
             case RDP_LOADTILE: {
@@ -975,6 +979,7 @@ static void walk(const u32 *dl) {
 
                 sTmemSrc[tmem] = sTimg != NULL ? (const u8 *) sTimg + (ult * sTimgWidth + uls) * bits / 8 : NULL;
                 sTmemStride[tmem] = sTimgWidth;
+                sTmemDxt[tmem] = 0;
                 break;
             }
             case RDP_LOADTLUT: {

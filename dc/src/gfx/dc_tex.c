@@ -30,6 +30,8 @@ typedef struct {
     u16 w, h; /* power-of-two size in VRAM */
     u32 fmt;  /* PVR_TXRFMT_* */
     u32 used; /* frame last used */
+    u32 sum;  /* dynamic textures: a checksum of the texels (and palette) converted */
+    u8 dynamic;
 } Entry;
 
 static Entry sCache[CACHE_SIZE];
@@ -48,9 +50,9 @@ static int in_c_data(const void *p) {
     return (const char *) p >= dc_text_end && (const char *) p < dc_data_end;
 }
 
-/* Textures the game decompressed have their odd rows pre-swapped for TMEM
-   (texSwapAltRowBytes: adjacent 32-bit words, or words two apart for 32-bit texels); it
-   reports each region here, and those rows are read with the swap undone */
+/* Regions the game decompressed textures into (texSwapAltRowBytes reports them, an upper
+   bound of their size): their texels do not change in place, so they skip the per-frame
+   content check. How odd rows are laid out comes from the load command (texel_offset) */
 #define SWAPPED_MAX 1024
 static struct {
     const u8 *start, *end;
@@ -178,22 +180,52 @@ static u32 lut_read(const DcTexKey *k, u32 i) {
     return (u16) ((((const u8 *) p)[0] << 8) | ((const u8 *) p)[1]);
 }
 
-/* 16-bit element x of a row */
-static u32 rd16(const DcTexKey *k, const u8 *row, int x, int x16) {
-    if (k->be) {
-        return (u32) ((row[x * 2] << 8) | row[x * 2 + 1]);
+/* The element of `size` bytes (1, 2 or 4) at N64 byte offset `off` of the source: C data in
+   the N64 word layout (byte o at o ^ 3), model files as big-endian bytes, what the game wrote
+   (decompressed, decoded) as native elements at the same offsets */
+static u32 element(const DcTexKey *k, u32 off, int size) {
+    const u8 *m = k->src;
+
+    if (k->n64words || k->be) {
+        u32 v = 0;
+        int j;
+
+        for (j = 0; j < size; j++) {
+            v = (v << 8) | m[k->n64words ? (off + j) ^ 3 : off + j];
+        }
+        return v;
     }
-    return ((const u16 *) row)[x ^ x16];
+    if (size == 2) {
+        return *(const u16 *) (m + off);
+    }
+    if (size == 4) {
+        return *(const u32 *) (m + off);
+    }
+    return m[off];
+}
+
+/* Where texel (x, y) is: its N64 byte offset from the load's start. The sampler reads odd
+   rows with the halves of each 64-bit word swapped (32-bit texels: words 8 bytes apart);
+   LOADBLOCK swaps them while loading word i when (i * dxt >> 11) & 1 (a dxt for the line
+   width makes that the odd rows: linear data; dxt 0: data pre-swapped in RAM); LOADTILE
+   loads rows as they are */
+static u32 texel_offset(const DcTexKey *k, int x, int y) {
+    const u32 bits = 4u << k->siz;
+    u32 off = (u32) y * k->stride * bits / 8 + (u32) x * bits / 8;
+    int flip = 0;
+
+    if (k->block) {
+        flip = (y & 1) ^ (int) ((((off >> 3) * k->dxt) >> 11) & 1);
+    }
+    if (flip) {
+        off ^= k->siz == 3 ? 8 : 4;
+    }
+    return off;
 }
 
 /* Texel (x, y) of the source as ARGB, in the cache entry's PVR format */
 static u16 texel(const DcTexKey *k, int x, int y) {
-    const u8 *row;
-    const u32 bits = 4u << k->siz;
-    /* index flips: the N64 word layout (C data), and odd rows pre-swapped for TMEM */
-    const int odd = k->swapped && (y & 1);
-    const int x16 = (k->n64words ? 1 : 0) ^ (odd ? 2 : 0), x8 = (k->n64words ? 3 : 0) ^ (odd ? 4 : 0);
-    const int x32 = odd ? 2 : 0;
+    u32 off;
 
     if (x >= k->w) {
         x = k->w - 1;
@@ -201,45 +233,48 @@ static u16 texel(const DcTexKey *k, int x, int y) {
     if (y >= k->h) {
         y = k->h - 1;
     }
-    row = (const u8 *) k->src + (u32) y * k->stride * bits / 8;
+    off = texel_offset(k, x, y);
     switch ((k->fmt << 2) | k->siz) {
         case (0 << 2) | 2: /* RGBA16 */
-            return rgba16_to_1555((u16) rd16(k, row, x, x16));
+            return rgba16_to_1555((u16) element(k, off, 2));
         case (0 << 2) | 3: { /* RGBA32 */
-            const u32 c = k->be ? __builtin_bswap32(((const u32 *) row)[x]) : ((const u32 *) row)[x ^ x32];
+            const u32 c = element(k, off, 4);
 
             return to_4444(c >> 24, (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
         }
         case (2 << 2) | 0: { /* CI4 */
-            const u32 i = (row[(x >> 1) ^ x8] >> ((x & 1) ? 0 : 4)) & 15;
+            const u32 i = (element(k, off, 1) >> ((x & 1) ? 0 : 4)) & 15;
 
             return k->tlut != NULL ? lut_entry(k, lut_read(k, i)) : 0;
         }
         case (2 << 2) | 1: /* CI8 */
-            return k->tlut != NULL ? lut_entry(k, lut_read(k, row[x ^ x8])) : 0;
+            return k->tlut != NULL ? lut_entry(k, lut_read(k, element(k, off, 1))) : 0;
         case (3 << 2) | 0: { /* IA4: 3 bits intensity, 1 alpha */
-            const u32 v = (row[(x >> 1) ^ x8] >> ((x & 1) ? 0 : 4)) & 15;
+            const u32 v = (element(k, off, 1) >> ((x & 1) ? 0 : 4)) & 15;
             const u32 i = (v >> 1) * 255 / 7;
 
             return to_4444(i, i, i, (v & 1) ? 255 : 0);
         }
         case (3 << 2) | 1: { /* IA8 */
-            const u32 v = row[x ^ x8];
+            const u32 v = element(k, off, 1);
 
             return to_4444((v >> 4) * 17, (v >> 4) * 17, (v >> 4) * 17, (v & 15) * 17);
         }
         case (3 << 2) | 2: { /* IA16 */
-            const u32 v = rd16(k, row, x, x16);
+            const u32 v = element(k, off, 2);
 
             return to_4444(v >> 8, v >> 8, v >> 8, v & 0xFF);
         }
         case (4 << 2) | 0: { /* I4 */
-            const u32 i = ((row[(x >> 1) ^ x8] >> ((x & 1) ? 0 : 4)) & 15) * 17;
+            const u32 i = ((element(k, off, 1) >> ((x & 1) ? 0 : 4)) & 15) * 17;
 
             return to_4444(i, i, i, i);
         }
-        case (4 << 2) | 1: /* I8 */
-            return to_4444(row[x ^ x8], row[x ^ x8], row[x ^ x8], row[x ^ x8]);
+        case (4 << 2) | 1: { /* I8 */
+            const u32 i = element(k, off, 1);
+
+            return to_4444(i, i, i, i);
+        }
         default:
             return 0xFFFF;
     }
@@ -282,9 +317,50 @@ void dc_tex_new_frame(void) {
     }
 }
 
+/* A source's bytes: its rows, as the stride says */
+static u32 src_bytes(const DcTexKey *k) {
+    const u32 bits = 4u << k->siz;
+
+    return ((u32) (k->h - 1) * k->stride + k->w) * bits / 8 + 1;
+}
+
+/* A checksum of the texels and the palette */
+static u32 checksum(const DcTexKey *k) {
+    const u8 *b = k->src;
+    u32 n = src_bytes(k), i, sum = 2166136261u;
+
+    for (i = 0; i < n; i++) {
+        sum = (sum ^ b[i]) * 16777619u;
+    }
+    if (k->tlut != NULL) {
+        const u8 *t = (const u8 *) k->tlut;
+        const u32 entries = k->siz == 0 ? 16 : 256;
+
+        for (i = 0; i < entries * 2; i++) {
+            sum = (sum ^ t[i]) * 16777619u;
+        }
+    }
+    return sum;
+}
+
+/* Converts the source into a VRAM texture of w x h (powers of two). Past the source's size:
+   a power-of-two source smaller than the PVR's minimum (8) repeats itself, so a tiled
+   texture keeps its period; any other repeats its edge */
+static void convert(const DcTexKey *k, pvr_ptr_t vram, u16 w, u16 h) {
+    const int rx = (k->w & (k->w - 1)) == 0, ry = (k->h & (k->h - 1)) == 0;
+    int x, y;
+
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            sBuf[y * w + x] = texel(k, rx ? x % k->w : x, ry ? y % k->h : y);
+        }
+    }
+    pvr_txr_load(sBuf, vram, (size_t) w * h * 2);
+}
+
 int dc_tex_get(const DcTexKey *k, DcTex *out) {
     Entry *e = NULL;
-    int i, x, y;
+    int i;
 
     DcTexKey kk;
 
@@ -293,8 +369,7 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
     }
     kk = *k;
     kk.n64words = in_c_data(k->src);
-    kk.swapped = !kk.n64words && in_swapped(k->src);
-    kk.be = !kk.n64words && !kk.swapped && in_be(k->src);
+    kk.be = !kk.n64words && in_be(k->src);
     k = &kk;
     for (i = 0; i < sCount; i++) {
         if (memcmp(&sCache[i].key, k, sizeof(*k)) == 0) {
@@ -302,16 +377,25 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
             break;
         }
     }
+    if (e != NULL && e->dynamic && e->used != sFrame) {
+        /* once a frame: the game may have written another image at the same address */
+        const u32 sum = checksum(k);
+
+        if (sum != e->sum) {
+            convert(k, e->vram, e->w, e->h);
+            e->sum = sum;
+        }
+    }
     if (e == NULL) {
         const u16 w = pow2(k->w), h = pow2(k->h);
         static int logged;
-
-        if (logged++ < 24) { /* debug: the first textures converted */
-            dc_log("tex %08x %ux%u stride %u fmt %u siz %u tlut %08x cdata %d swapped %d be %d\n", (unsigned int) k->src,
-                   k->w, k->h, k->stride, k->fmt, k->siz, (unsigned int) k->tlut, k->n64words, k->swapped, k->be);
-        }
         pvr_ptr_t vram;
 
+        if (logged++ < 24) { /* debug: the first textures converted */
+            dc_log("tex %08x %ux%u stride %u fmt %u siz %u tlut %08x cdata %d be %d block %d dxt %u\n",
+                   (unsigned int) k->src, k->w, k->h, k->stride, k->fmt, k->siz, (unsigned int) k->tlut, k->n64words,
+                   k->be, k->block, k->dxt);
+        }
         if (sBuf == NULL && (sBuf = memalign(32, 1024 * 1024 * 2)) == NULL) {
             return 0;
         }
@@ -319,24 +403,18 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
             sFlush = 1; /* full: emptied at the next frame */
             return 0;
         }
-        /* Past the source's size: a power-of-two source smaller than the PVR's minimum (8)
-           repeats itself, so a tiled texture keeps its period; any other repeats its edge */
-        {
-            const int rx = (k->w & (k->w - 1)) == 0, ry = (k->h & (k->h - 1)) == 0;
-
-            for (y = 0; y < h; y++) {
-                for (x = 0; x < w; x++) {
-                    sBuf[y * w + x] = texel(k, rx ? x % k->w : x, ry ? y % k->h : y);
-                }
-            }
-        }
-        pvr_txr_load(sBuf, vram, (size_t) w * h * 2);
+        convert(k, vram, w, h);
         e = &sCache[sCount++];
         e->key = *k;
         e->vram = vram;
         e->w = w;
         e->h = h;
         e->fmt = pvr_format(k);
+        /* Texels that can change in place: neither the program's data, nor a model file, nor
+           a texture the game decompressed (reported, and its reuse too): e.g. the blood
+           animation's frames, decoded each time into the frame's dynamic memory */
+        e->dynamic = !k->n64words && !k->be && !in_swapped(k->src);
+        e->sum = e->dynamic ? checksum(k) : 0;
     }
     e->used = sFrame;
     out->vram = e->vram;

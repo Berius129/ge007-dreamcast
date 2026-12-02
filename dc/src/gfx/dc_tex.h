@@ -14,9 +14,10 @@ typedef struct {
     u16 stride;        /* texels between rows */
     u8 fmt, siz;       /* G_IM_FMT_*, G_IM_SIZ_* */
     u8 n64words;       /* set by dc_tex_get: texels in the N64 word layout (C data) */
-    u8 swapped;        /* set by dc_tex_get: odd rows pre-swapped for TMEM (decompressed) */
     u8 pad;            /* CI: 1 for an IA16 palette (else RGBA16) */
     u8 be;             /* set by dc_tex_get: big-endian texels (inside a model file) */
+    u8 block;          /* loaded by LOADBLOCK (else LOADTILE: rows as they are) */
+    u16 dxt;           /* LOADBLOCK's dxt: which words it swaps while loading */
 } DcTexKey;
 
 typedef struct {
