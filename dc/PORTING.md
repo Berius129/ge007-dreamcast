@@ -450,6 +450,13 @@ Intro sequence and stability:
   directory (header, rooms, environment data, portals and their points, up to the first
   room's data, the same layout in every level); each room's vertices and display lists once
   decompressed. The level after the credits now loads completely (`lvlStageLoad`).
+- **The reset at the level's first frame:** `stanTileDistanceRelated` clears 16 words of
+  the one 4-word record it is given; on the N64 the caller's padding after the record took
+  the rest, here the saved return address was zeroed and the return went to address 0 (the
+  boot ROM: Flycast restarts, no exception). A fixup clears one record.
+- **`dc_log` is serialised:** KallistiOS's serial writer turns the port off for good when it
+  waits too long for room in the FIFO, which two threads writing at once can cause (logs
+  that stopped mid-run while the game went on).
 
 ### Screenshots
 

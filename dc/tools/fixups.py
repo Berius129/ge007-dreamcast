@@ -343,7 +343,15 @@ def bg_room_swap(text, path):
 def stan_point_count(text, path):
     # A tile's point count is the top nibble of its tail half on the N64 (MIPS bit fields
     # start at the top); GCC here puts the first bit field at the bottom
-    return text.replace("tail.hdrTail.pointCount", "tail.half >> 12")
+    text = text.replace("tail.hdrTail.pointCount", "tail.half >> 12")
+    # stanTileDistanceRelated clears 16 words of the one record (4 words) it is given: on the N64 the callers' padding after it took the rest (IDO's frame layout);
+    # here it was the saved return address, zeroed, and the return went to address 0 (a reset)
+    old = "        if (i>15) break;\n"
+    if old in text:
+        if text.count(old) != 1:
+            raise SystemExit(f"fixups: {path}: expected one record-clearing loop")
+        text = text.replace(old, "        if (i>3) break; /* dc: one record */\n")
+    return text
 
 
 @fix("src/game/initpathtablelinks.c")

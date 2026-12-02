@@ -459,7 +459,12 @@ int osSetTimer(OSTimer *t, OSTime countdown, OSTime interval, OSMesgQueue *mq, O
 /* ---- Debug output ---- */
 
 /* Straight to the debug port (dbgio), unbuffered: stdio's buffer would hold the last
-   lines back, and lose them when the machine stops */
+   lines back, and lose them when the machine stops. One writer at a time: KallistiOS's
+   serial writer waits for room in the FIFO and clears its status flags after each byte;
+   two threads at once can each clear the other's "room" flag, and a writer that waits too
+   long turns the serial port off for good (every later line lost) */
+static mutex_t sLogLock = MUTEX_INITIALIZER;
+
 void dc_log(const char *fmt, ...) {
     char buf[256];
     va_list ap;
@@ -467,5 +472,11 @@ void dc_log(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    if (irq_inside_int()) {
+        dbgio_write_str(buf);
+        return;
+    }
+    mutex_lock(&sLogLock);
     dbgio_write_str(buf);
+    mutex_unlock(&sLogLock);
 }
