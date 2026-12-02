@@ -17,6 +17,7 @@
 #include "../ultra/dc_ultra.h"
 #include <dc/pvr.h>
 #include "dc_tex.h"
+#include <math.h>
 
 /* Fast3D opcodes */
 #define F3D_MTX 0x01
@@ -50,6 +51,17 @@
 #define MW_SEGMENT 0x06
 #define GEO_SHADE 0x00000004
 #define GEO_LIGHTING 0x00020000
+#define GEO_TEXTURE_GEN 0x00040000
+#define MV_LOOKATY 0x82
+#define MV_LOOKATX 0x84
+#define MV_L0 0x86
+#define MW_NUMLIGHT 0x02
+#define RDP_SETENVCOLOR 0xFB
+#define RDP_SETCOMBINE 0xFC
+
+/* Where a triangle's colour comes from, read from the combiner's first cycle (RGB):
+   (a - b) * c + d, the inputs that are not the texture */
+enum { SRC_WHITE, SRC_SHADE, SRC_PRIM, SRC_ENV };
 
 #define DL_DEPTH 18
 #define MTX_DEPTH 16
@@ -89,7 +101,17 @@ static float sMvp[4][4];
 static int sMvpDirty;
 static Vert sVerts[32];
 static float sVpScale[3], sVpTrans[3];
-static u32 sGeoMode, sPrim = 0xFFFFFFFF, sFillColor, sCimg, sZimg;
+static u32 sGeoMode, sPrim = 0xFFFFFFFF, sEnv = 0xFFFFFFFF, sFillColor, sCimg, sZimg;
+
+/* Lights (F3D): directional ones, then the ambient as light number sNumLights */
+typedef struct {
+    float r, g, b;
+    float x, y, z; /* direction, unit length */
+} DcLight;
+static DcLight sLights[8];
+static int sNumLights = 1;
+static float sLookX[3] = { 1, 0, 0 }, sLookY[3] = { 0, 1, 0 };
+static int sCombUsesTex = 1, sCombSrc = SRC_SHADE;
 static u32 sTris, sTrisDropped;
 static int sInited;
 static pvr_poly_hdr_t sHdr;
@@ -171,11 +193,42 @@ static void load_vertices(const u32 *w0w1) {
         o->s = v->tc[0] * (1.0f / 32.0f) * sTexScaleS;
         o->t = v->tc[1] * (1.0f / 32.0f) * sTexScaleT;
         if (sGeoMode & GEO_LIGHTING) {
-            o->argb = 0xFFA0A0A0; /* normals in cn: lighting comes later */
-        } else if (sGeoMode & GEO_SHADE) {
-            o->argb = 0xFF000000 | ((u32) v->cn[0] << 16) | ((u32) v->cn[1] << 8) | v->cn[2];
+            /* cn holds the normal: into eye space with the modelview, then lit */
+            const float (*m)[4] = sModel[sModelTop];
+            const float nx = (s8) v->cn[0], ny = (s8) v->cn[1], nz = (s8) v->cn[2];
+            float ex = nx * m[0][0] + ny * m[1][0] + nz * m[2][0];
+            float ey = nx * m[0][1] + ny * m[1][1] + nz * m[2][1];
+            float ez = nx * m[0][2] + ny * m[1][2] + nz * m[2][2];
+            const float len = sqrtf(ex * ex + ey * ey + ez * ez);
+            const DcLight *amb = &sLights[sNumLights & 7];
+            float r = amb->r, g = amb->g, b = amb->b;
+            int l;
+
+            if (len > 0.0f) {
+                ex /= len, ey /= len, ez /= len;
+            }
+            for (l = 0; l < sNumLights && l < 7; l++) {
+                const float d = ex * sLights[l].x + ey * sLights[l].y + ez * sLights[l].z;
+
+                if (d > 0.0f) {
+                    r += sLights[l].r * d;
+                    g += sLights[l].g * d;
+                    b += sLights[l].b * d;
+                }
+            }
+            o->argb = ((u32) v->cn[3] << 24) | ((u32) (r > 255.0f ? 255.0f : r) << 16) |
+                      ((u32) (g > 255.0f ? 255.0f : g) << 8) | (u32) (b > 255.0f ? 255.0f : b);
+            if (sGeoMode & GEO_TEXTURE_GEN) {
+                /* Reflection mapping: the normal against the lookat axes, -1..1 to the
+                   texture scale's range */
+                const float gx = ex * sLookX[0] + ey * sLookX[1] + ez * sLookX[2];
+                const float gy = ex * sLookY[0] + ey * sLookY[1] + ez * sLookY[2];
+
+                o->s = (gx * 0.5f + 0.5f) * 1024.0f * sTexScaleS;
+                o->t = (gy * 0.5f + 0.5f) * 1024.0f * sTexScaleT;
+            }
         } else {
-            o->argb = 0xFF000000 | (sPrim >> 8);
+            o->argb = ((u32) v->cn[3] << 24) | ((u32) v->cn[0] << 16) | ((u32) v->cn[1] << 8) | v->cn[2];
         }
     }
 }
@@ -196,7 +249,7 @@ static const Tile *set_header(DcTex *tex) {
     pvr_poly_cxt_t cxt;
     pvr_poly_hdr_t hdr;
 
-    if (sTexOn) {
+    if (sTexOn && sCombUsesTex) {
         memset(&key, 0, sizeof(key));
         key.src = sTmemSrc[tile->tmem & 511];
         key.fmt = tile->fmt;
@@ -272,7 +325,21 @@ static void triangle(int a, int b, int c) {
         pv.z = iw;
         pv.u = tile != NULL ? (v[k]->s * fs - os) * iw2 : 0.0f;
         pv.v = tile != NULL ? (v[k]->t * ft - ot) * ih2 : 0.0f;
-        pv.argb = v[k]->argb;
+        switch (sCombSrc) {
+            case SRC_SHADE:
+                pv.argb = (sGeoMode & GEO_SHADE) || (sGeoMode & GEO_LIGHTING) ? v[k]->argb : 0xFFFFFFFF;
+                break;
+            case SRC_PRIM:
+                pv.argb = (sPrim << 24) | (sPrim >> 8);
+                break;
+            case SRC_ENV:
+                pv.argb = (sEnv << 24) | (sEnv >> 8);
+                break;
+            default:
+                pv.argb = 0xFFFFFFFF;
+                break;
+        }
+        pv.argb |= 0xFF000000; /* opaque list for now */
         pv.oargb = 0;
         pvr_prim(&pv, sizeof(pv));
     }
@@ -316,6 +383,11 @@ static void walk(const u32 *dl) {
             case F3D_MOVEWORD:
                 if ((w0 & 0xFF) == MW_SEGMENT) {
                     sSegments[(((w0 >> 8) & 0xFFFF) / 4) & 0x0F] = (w1 & 0x1FFFFFFF) ? (w1 | 0x80000000) : 0;
+                } else if ((w0 & 0xFF) == MW_NUMLIGHT) {
+                    sNumLights = (int) ((w1 & 0x7FFFFFFF) / 32) - 1;
+                    if (sNumLights < 0 || sNumLights > 7) {
+                        sNumLights = 1;
+                    }
                 }
                 break;
             case F3D_MTX: {
@@ -353,8 +425,38 @@ static void walk(const u32 *dl) {
                 }
                 sMvpDirty = 1;
                 break;
-            case F3D_MOVEMEM:
-                if (((w0 >> 16) & 0xFF) == MV_VIEWPORT) {
+            case F3D_MOVEMEM: {
+                const u32 idx = (w0 >> 16) & 0xFF;
+
+                if (idx >= MV_L0 && idx < MV_L0 + 16) {
+                    /* A light: colour bytes 0-2, direction (signed) bytes 8-10 */
+                    const u8 *l = resolve(w1);
+                    DcLight *o = &sLights[((idx - MV_L0) / 2) & 7];
+
+                    if (l != NULL) {
+                        const float dx = (s8) l[8], dy = (s8) l[9], dz = (s8) l[10];
+                        const float len = sqrtf(dx * dx + dy * dy + dz * dz);
+
+                        o->r = l[0], o->g = l[1], o->b = l[2];
+                        o->x = len > 0 ? dx / len : 0, o->y = len > 0 ? dy / len : 0, o->z = len > 0 ? dz / len : 0;
+                    }
+                    break;
+                }
+                if (idx == MV_LOOKATX || idx == MV_LOOKATY) {
+                    const u8 *l = resolve(w1);
+                    float *d = idx == MV_LOOKATX ? sLookX : sLookY;
+
+                    if (l != NULL) {
+                        const float dx = (s8) l[8], dy = (s8) l[9], dz = (s8) l[10];
+                        const float len = sqrtf(dx * dx + dy * dy + dz * dz);
+
+                        if (len > 0) {
+                            d[0] = dx / len, d[1] = dy / len, d[2] = dz / len;
+                        }
+                    }
+                    break;
+                }
+                if (idx == MV_VIEWPORT) {
                     const s16 *vp = resolve(w1);
 
                     if (vp != NULL) {
@@ -367,6 +469,7 @@ static void walk(const u32 *dl) {
                     }
                 }
                 break;
+            }
             case F3D_VTX:
                 load_vertices(cur);
                 break;
@@ -452,6 +555,27 @@ static void walk(const u32 *dl) {
                 if (tmem >= 256 && sTimg != NULL) {
                     sTlut = (const u16 *) sTimg - (tmem - 256);
                 }
+                break;
+            }
+            case RDP_SETENVCOLOR:
+                sEnv = w1;
+                break;
+            case RDP_SETCOMBINE: {
+                /* Cycle 1 RGB: a (w0 20-23), c (w0 15-19), b (w1 28-31), d (w1 15-17) */
+                const u32 a = (w0 >> 20) & 15, c = (w0 >> 15) & 31, b = (w1 >> 28) & 15, d = (w1 >> 15) & 7;
+                const u32 in[4] = { a, b, c, d };
+                int k, shade = 0, prim = 0, env = 0;
+
+                sCombUsesTex = 0;
+                for (k = 0; k < 4; k++) {
+                    if (in[k] == 1 || in[k] == 2 || (k == 2 && (in[k] == 8 || in[k] == 9))) {
+                        sCombUsesTex = 1; /* TEXEL0/1 (or their alpha as c) */
+                    }
+                    shade |= in[k] == 4 || (k == 2 && in[k] == 11);
+                    prim |= in[k] == 3 || (k == 2 && in[k] == 10);
+                    env |= in[k] == 5 || (k == 2 && in[k] == 12);
+                }
+                sCombSrc = shade ? SRC_SHADE : prim ? SRC_PRIM : env ? SRC_ENV : SRC_WHITE;
                 break;
             }
             case RDP_SETPRIMCOLOR:

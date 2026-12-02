@@ -319,9 +319,23 @@ Points to check:
     - compiled in C as u32 arrays (in `.data`, `_etext`..`_edata`: the Rare logo...): the
       N64 word layout, 16-bit element i at `[i ^ 1]`, byte i at `[i ^ 3]`.
   - First result: the Rare logo, textured and in perspective.
+- **Lighting (F3D):**
+  - lights from `G_MOVEMEM` (`G_MV_L0`…: colour bytes 0-2, signed direction bytes 8-10)
+    and their count from `G_MOVEWORD`/`G_MW_NUMLIGHT`; the ambient is the light after the
+    directional ones;
+  - the vertex normal (`cn`, signed) goes into eye space with the modelview and is
+    normalized; colour = ambient + Σ light · max(0, n·L), clamped, alpha from the vertex.
+- **Texture generation (`G_TEXTURE_GEN`):** reflection mapping. `s`/`t` come from the eye-space
+  normal against the lookat axes (`G_MV_LOOKATX/Y`), from -1..1 to the range of `G_TEXTURE`'s
+  scale.
+- **Combiner (first reading):**
+  - `G_SETCOMBINE`, cycle 1 RGB `(a - b) * c + d`, decides whether the texture is used and
+    where the colour comes from (shade, primitive, environment or white);
+  - the texture is modulated by that colour;
+  - the Rare logo, for one, is TEXEL0 × PRIMITIVE, with lighting only driving its reflection
+    mapping.
+- **Result:** the Rare logo lit, with relief and reflections, its lettering readable.
 - **Still to do:**
-  - lighting (lit surfaces are modulated by a flat grey for now, so they look dark);
-  - a small non-power-of-two texture (20x3) that looks scrambled;
   - clipping (triangles behind the eye are dropped);
   - translucency and the combiner;
   - texture rectangles (2D: text, HUD, logos);
