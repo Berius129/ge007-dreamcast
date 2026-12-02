@@ -431,6 +431,18 @@ Intro sequence and stability:
 - **Dynamic textures:** textures outside the program's data, model files and the texture
   pool (e.g. the blood animation, decoded each frame into dynamic memory at the same
   addresses) are checked by content once a frame and converted again when they change.
+- **The stop after the cast credits (~64 s):** at the next level start `texReset` ran again
+  on the global image table (`assets/oddtextures.c`), compiled in C and used in place. On
+  the N64 it is copied fresh from ROM each time; here the previous loads had already
+  replaced its texture numbers with the loaded textures' addresses, so `texLoad` read
+  addresses as texture numbers, got sizes from outside the texture table and copied
+  hundreds of KB from ROM into its 4000-byte stack buffer, over every thread's stack (jumps
+  into data, "SH4 exception when blocked", silent resets). The table is now in a section of
+  its own (`dc_globalimages`, by a fixup), kept pristine at start-up and restored at each
+  `texReset` (`dc/src/dc_segments.c`). `dc_main.c` also reports CPU exceptions with the
+  whole context (KallistiOS prints only the PC). Note: GCC's soft-gUSA atomics leave a
+  small negative value in r15 for a few instructions; a saved context with r15 near
+  0xFFFFFFF8 is legitimate.
 
 ### Screenshots
 

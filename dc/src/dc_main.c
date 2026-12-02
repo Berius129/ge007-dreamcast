@@ -55,10 +55,51 @@ u32 dc_watch_expect;
 extern OSThread mainThread;
 void mainproc(void *args);
 
+/* Debug: a CPU exception reported with the whole context (KOS prints only the PC, then
+   reboots): the registers, the thread, and the code addresses on its stack (resolve them
+   with sh-elf-addr2line). The machine then stays stopped, for the log to be read. */
+static void exception_report(irq_t code, irq_context_t *c, void *data) {
+    kthread_t *self = thd_get_current();
+    const u32 *sp = (const u32 *) (c->r[15] & ~3u);
+    int k, shown = 0;
+
+    (void) data;
+    dbgio_printf("\nexception %03x: pc %08x pr %08x sr %08x thread %d '%s'\n", (unsigned int) code,
+                 (unsigned int) c->pc, (unsigned int) c->pr, (unsigned int) c->sr, self != NULL ? (int) self->tid : -1,
+                 self != NULL ? self->label : "?");
+    for (k = 0; k < 16; k += 4) {
+        dbgio_printf("  r%-2d %08x %08x %08x %08x\n", k, (unsigned int) c->r[k], (unsigned int) c->r[k + 1],
+                     (unsigned int) c->r[k + 2], (unsigned int) c->r[k + 3]);
+    }
+    if ((u32) sp >= 0x8C000000 && (u32) sp < 0x8D000000 - 4096) {
+        dbgio_printf("  stack:");
+        for (k = 0; k < 1024 && shown < 24; k++) {
+            if (sp[k] >= 0x8C010000 && sp[k] < 0x8C200000) {
+                dbgio_printf(" %x:%08x", k * 4, (unsigned int) sp[k]);
+                shown++;
+            }
+        }
+        dbgio_printf("\n");
+    }
+    for (;;) {
+    }
+}
+
 int main(int argc, char **argv) {
     (void) argc;
     (void) argv;
+    irq_set_handler(EXC_ILLEGAL_INSTR, exception_report, NULL);
+    irq_set_handler(EXC_SLOT_ILLEGAL_INSTR, exception_report, NULL);
+    irq_set_handler(EXC_DATA_ADDRESS_READ, exception_report, NULL);
+    irq_set_handler(EXC_DATA_ADDRESS_WRITE, exception_report, NULL);
+    irq_set_handler(EXC_GENERAL_FPU, exception_report, NULL);
+    irq_set_handler(EXC_SLOT_FPU, exception_report, NULL);
     dc_log("ge007-dreamcast\n");
+    {
+        extern void dc_globalimages_init(void);
+
+        dc_globalimages_init();
+    }
     dc_arena_guard_init();
     osInitialize();
     {

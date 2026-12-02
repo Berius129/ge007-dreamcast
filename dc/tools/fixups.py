@@ -261,8 +261,34 @@ def image_bank(text, path):
 
     globalbank_rdram_offset = (u32)pGlobalimagetable + 0xFE000000;"""
     new = """    pGlobalimagetable = 0; /* dc: the compiled table, used in place */
-    globalbank_rdram_offset = 0;"""
+    globalbank_rdram_offset = 0;
+    {
+        /* dc: as fresh as the N64's copy from ROM: the last reset's loads replaced its
+           texture numbers with the addresses of the loaded textures */
+        extern void dc_globalimages_restore(void);
+
+        dc_globalimages_restore();
+    }"""
+    earlier = """    pGlobalimagetable = 0; /* dc: the compiled table, used in place */
+    globalbank_rdram_offset = 0;
+"""
+    if new not in text and earlier in text:
+        return text.replace(earlier, new + "\n", 1) # a mirror fixed by an earlier version
     return sub_once(text, old, new, path)
+
+
+@fix("assets/oddtextures.c")
+def oddtextures_section(text, path):
+    # The global image table (display lists and image entries) in a section of its own, so
+    # that dc/src/dc_segments.c can keep a pristine copy of it and restore it at each texReset
+    attr = '__attribute__((section("dc_globalimages"))) '
+    if attr in text:
+        return text
+    new, n = re.subn(r"^([A-Za-z][^\n=;]*?)(\s*=\s*\{)", lambda m: m.group(1) + " " + attr.strip() + m.group(2),
+                     text, flags=re.M)
+    if n == 0:
+        raise SystemExit(f"fixups: {path}: no definitions found")
+    return new
 
 
 @fix("src/game/image.c")
