@@ -471,6 +471,90 @@ static void quad(float x0, float y0, float x1, float y1, const Tile *tile, float
     }
 }
 
+/* Images drawn a row at a time (title screens: one texture rectangle per row of a block in
+   memory, each with its own colour for a gradient): consecutive rows are gathered into one
+   quad over one texture of the whole block, the first and last rows' colours at its top and
+   bottom edges (the PowerVR's interpolation is the game's gradient). */
+static struct {
+    int rows;                /* 0: none pending */
+    float x0, x1, y0, s0, s1;
+    const u8 *src;
+    u32 row_bytes, top, bottom;
+    Tile tile;
+} sStrip;
+
+static void strip_flush(void) {
+    DcTexKey key;
+    DcTex tex;
+    HdrKey hk;
+    pvr_vertex_t pv;
+    int list, k;
+
+    if (sStrip.rows == 0) {
+        return;
+    }
+    list = pick_list();
+    memset(&key, 0, sizeof(key));
+    key.src = sStrip.src;
+    key.fmt = sStrip.tile.fmt;
+    key.siz = sStrip.tile.siz;
+    key.w = ((sStrip.tile.lrs - sStrip.tile.uls) >> 2) + 1;
+    key.h = (u16) sStrip.rows;
+    key.stride = (u16) (sStrip.row_bytes * 8 / (sStrip.tile.siz == 3 ? 32u : (4u << sStrip.tile.siz)));
+    memset(&hk, 0, sizeof(hk));
+    hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
+    if (dc_tex_get(&key, &tex)) {
+        hk.vram = tex.vram;
+        hk.fmt = tex.fmt;
+        hk.w = tex.w;
+        hk.h = tex.h;
+        hk.clamp = PVR_UVCLAMP_UV;
+    }
+    emit_header(list, &hk);
+    for (k = 0; k < 4; k++) {
+        const int right = k & 1, bottom = k >> 1;
+        const u32 argb = bottom ? sStrip.bottom : sStrip.top;
+
+        pv.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+        pv.x = (right ? sStrip.x1 : sStrip.x0) * SCALE;
+        pv.y = (sStrip.y0 + (bottom ? sStrip.rows : 0)) * SCALE;
+        pv.z = Z_2D;
+        pv.u = hk.vram != NULL ? (right ? sStrip.s1 : sStrip.s0) / tex.w : 0.0f;
+        pv.v = hk.vram != NULL ? (bottom ? (float) sStrip.rows : 0.0f) / tex.h : 0.0f;
+        pv.argb = list == L_OP ? (argb | 0xFF000000) : argb;
+        pv.oargb = 0;
+        emit(list, &pv);
+    }
+    sStrip.rows = 0;
+}
+
+/* A one-row texture rectangle: continues the pending strip, or starts one. FALSE if it is
+   not a row of an image in memory (then drawn on its own) */
+static int strip_add(float x0, float x1, float y0, float s0, float s1, const Tile *tile, u32 argb) {
+    const u8 *src = sTmemSrc[tile->tmem & 511];
+    const u32 bits = tile->siz == 3 ? 32u : (4u << tile->siz);
+    const u32 row_bytes = ((((tile->lrs - tile->uls) >> 2) + 1) * bits + 7) / 8;
+
+    if (src == NULL || tile->lrt != tile->ult) {
+        return 0;
+    }
+    if (sStrip.rows != 0 && sStrip.x0 == x0 && sStrip.x1 == x1 && sStrip.s0 == s0 &&
+        sStrip.y0 + sStrip.rows == y0 && sStrip.src + sStrip.rows * row_bytes == src &&
+        sStrip.tile.fmt == tile->fmt && sStrip.tile.siz == tile->siz && sStrip.rows < 1024) {
+        sStrip.rows++;
+        sStrip.bottom = argb;
+        return 1;
+    }
+    strip_flush();
+    sStrip.rows = 1;
+    sStrip.x0 = x0, sStrip.x1 = x1, sStrip.y0 = y0, sStrip.s0 = s0, sStrip.s1 = s1;
+    sStrip.src = src;
+    sStrip.row_bytes = row_bytes;
+    sStrip.top = sStrip.bottom = argb;
+    sStrip.tile = *tile;
+    return 1;
+}
+
 static void walk(const u32 *dl) {
     const u32 *stack[DL_DEPTH];
     int depth = 0, cmds = 0;
@@ -593,11 +677,13 @@ static void walk(const u32 *dl) {
                 load_vertices(cur);
                 break;
             case F3D_TRI1:
+                strip_flush();
                 triangle(((w1 >> 16) & 0xFF) / 10, ((w1 >> 8) & 0xFF) / 10, (w1 & 0xFF) / 10);
                 break;
             case F3D_TRI4: {
                 int k;
 
+                strip_flush();
                 for (k = 0; k < 4; k++) {
                     const int x = (w1 >> (8 * k)) & 15, y = (w1 >> (8 * k + 4)) & 15, z = (w0 >> (4 * k)) & 15;
 
@@ -701,21 +787,11 @@ static void walk(const u32 *dl) {
                     x1 += 1.0f;
                 }
                 dl += 4;
-                {
-                    static int logged; /* debug: the first texture rectangles */
-
-                    if (logged < 6 && sTris == 0) {
-                        logged++;
-                        dc_log("texrect raw %08x %08x half2 %08x cont %08x, settimg %08x\n", (unsigned int) w0,
-                               (unsigned int) w1, (unsigned int) dl[-3], (unsigned int) dl[-1], (unsigned int) sTimgRaw);
-                        dc_log("texrect %d,%d-%d,%d tile %d fmt %d siz %d tmem %d line %d size %d,%d-%d,%d src %08x "
-                               "timg %08x cyc %d s %d t %d\n",
-                               (int) xl, (int) yl, (int) xh, (int) yh, (int) ((w1 >> 24) & 7), tile->fmt, tile->siz,
-                               tile->tmem, tile->line, tile->uls, tile->ult, tile->lrs, tile->lrt,
-                               (unsigned int) sTmemSrc[tile->tmem & 511], (unsigned int) sTimg,
-                               (int) ((sOtherH >> 20) & 3), (int) s, (int) t);
-                    }
+                if (yh - yl <= 1.0f && dsdx == 1.0f &&
+                    strip_add(xl, x1, yl, s, s + (x1 - xl) * dsdx, tile, source_argb(0xFFFFFFFF))) {
+                    break;
                 }
+                strip_flush();
                 quad(xl, yl, x1, yh, tile, s, t, s + (x1 - xl) * dsdx, t + (yh - yl) * dtdy,
                      source_argb(0xFFFFFFFF));
                 break;
@@ -767,6 +843,7 @@ static void walk(const u32 *dl) {
                 if (sCimg == sZimg) {
                     break;
                 }
+                strip_flush();
                 if (fill && x1 - x0 >= 300.0f && y1 - y0 >= 200.0f) {
                     pvr_set_bg_color(((fill_argb(sFillColor) >> 16) & 0xFF) / 255.0f,
                                      ((fill_argb(sFillColor) >> 8) & 0xFF) / 255.0f,
@@ -821,7 +898,9 @@ void dc_gfx_run_task(OSTask *task) {
     }
     dc_tex_new_frame();
 
+    sStrip.rows = 0;
     walk(dl);
+    strip_flush();
 
     pvr_wait_ready();
     pvr_scene_begin();

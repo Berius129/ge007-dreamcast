@@ -335,6 +335,31 @@ Points to check:
   - the Rare logo, for one, is TEXEL0 × PRIMITIVE, with lighting only driving its reflection
     mapping.
 - **Result:** the Rare logo lit, with relief and reflections, its lettering readable.
+- **The three PowerVR lists:**
+  - triangles are buffered per list while the list is walked, then sent opaque, punch-through,
+    translucent (the PVR sorts the last per pixel);
+  - the RDP render mode picks the list: `ZMODE_XLU` → translucent, `CVG_X_ALPHA` or alpha
+    compare → punch-through, blended without depth writes → translucent, else opaque;
+  - depth compares with `G_ZBUFFER` + `Z_CMP` and writes with `Z_UPD`;
+  - alpha from the colour source and the texture (`MODULATEALPHA`) outside the opaque list;
+  - `G_SETOTHERMODE_L/H` tracked.
+- **2D:**
+  - `G_TEXRECT` (+ `G_RDPHALF_2` s/t, `G_RDPHALF_CONT` dsdx/dtdy) → a screen quad (copy mode:
+    a quarter of dsdx, inclusive right edge);
+  - `G_FILLRECT` not over the Z buffer: the background colour if it covers the screen, else a
+    quad (fill mode: the fill colour, inclusive edges).
+- **Row-by-row images:** title screens draw an image as one one-row texture rectangle per
+  row, each row with its own primitive colour (a gradient). Consecutive rows of the same
+  image (next row in memory, same x and width) are gathered into one quad over one texture of
+  the block, with the top and bottom rows' colours at its edges (the PVR's interpolation is
+  the game's gradient). One conversion, cached, instead of 300 512x8 textures a frame (they
+  filled VRAM and halved the frame rate).
+- **Addresses:** the game also passes physical addresses (its `K0_TO_PHYS`: `0x0C...`, DC RAM);
+  `resolve()` takes them when segment 12 is unset.
+- **Resolution:** the title screens use a 440-wide frame buffer; N64 pixels scale by
+  640 / the width `G_SETCIMG` gives.
+- **Result:** the gun barrel screen's full-screen image with its gradient, and translucent 2D
+  over it.
 - **Still to do:**
   - clipping (triangles behind the eye are dropped);
   - translucency and the combiner;
