@@ -8,12 +8,15 @@
  * offset below), resolved with the segment table the list sets with G_MOVEWORD.
  *
  * Each graphics task is one PowerVR frame. The RSP's work is done here on the CPU: the
- * matrix stack, the 16-vertex buffer transformed to clip space, the viewport. Triangles go
- * to the opaque list with depth 1/w. So far: vertex colours (or flat grey under lighting), no
- * textures, triangles behind the eye dropped rather than clipped.
+ * matrix stack, the 16-vertex buffer transformed to clip space, the viewport, texture
+ * coordinates scaled at vertex load (G_TEXTURE). The RDP's texture state (images, tiles,
+ * TMEM loads, palettes) picks each triangle's texture (dc_tex.c), modulated by the vertex
+ * colour. Triangles go to the opaque list with depth 1/w. So far: flat grey under lighting,
+ * triangles behind the eye dropped rather than clipped, no translucency.
  */
 #include "../ultra/dc_ultra.h"
 #include <dc/pvr.h>
+#include "dc_tex.h"
 
 /* Fast3D opcodes */
 #define F3D_MTX 0x01
@@ -27,6 +30,13 @@
 #define F3D_MOVEWORD 0xBC
 #define F3D_POPMTX 0xBD
 #define F3D_TRI1 0xBF
+#define F3D_TEXTURE 0xBB
+#define RDP_LOADTLUT 0xF0
+#define RDP_SETTILESIZE 0xF2
+#define RDP_LOADBLOCK 0xF3
+#define RDP_LOADTILE 0xF4
+#define RDP_SETTILE 0xF5
+#define RDP_SETTIMG 0xFD
 #define RDP_FILLRECT 0xF6
 #define RDP_SETFILLCOLOR 0xF7
 #define RDP_SETPRIMCOLOR 0xFA
@@ -48,8 +58,28 @@
 
 typedef struct {
     float x, y, z, w; /* clip space */
+    float s, t;       /* texels, scaled by G_TEXTURE (before the tile's shift and origin) */
     u32 argb;
 } Vert;
+
+typedef struct {
+    u8 fmt, siz, palette, cms, cmt, masks, maskt, shifts, shiftt;
+    u16 line, tmem;
+    u16 uls, ult, lrs, lrt; /* 10.2 */
+} Tile;
+
+static Tile sTiles[8];
+static const void *sTmemSrc[512]; /* what each TMEM address was loaded from */
+static u16 sTmemStride[512];     /* LOADTILE: texels between the source's rows (0: the tile's line) */
+static const u16 *sTlut;         /* palette entry 0 (TMEM 256) */
+static const void *sTimg;
+static u8 sTimgFmt, sTimgSiz;
+static u16 sTimgWidth;
+static int sTexOn, sTexTile;
+static float sTexScaleS = 1.0f, sTexScaleT = 1.0f;
+static const void *sHdrKey; /* the texture the last header sent was for (NULL: none) */
+static int sHdrSent;
+static u32 sTexMisses;
 
 static u32 sSegments[16];
 static float sProj[4][4];
@@ -138,6 +168,8 @@ static void load_vertices(const u32 *w0w1) {
         o->y = x * sMvp[0][1] + y * sMvp[1][1] + z * sMvp[2][1] + sMvp[3][1];
         o->z = x * sMvp[0][2] + y * sMvp[1][2] + z * sMvp[2][2] + sMvp[3][2];
         o->w = x * sMvp[0][3] + y * sMvp[1][3] + z * sMvp[2][3] + sMvp[3][3];
+        o->s = v->tc[0] * (1.0f / 32.0f) * sTexScaleS;
+        o->t = v->tc[1] * (1.0f / 32.0f) * sTexScaleT;
         if (sGeoMode & GEO_LIGHTING) {
             o->argb = 0xFFA0A0A0; /* normals in cn: lighting comes later */
         } else if (sGeoMode & GEO_SHADE) {
@@ -148,9 +180,71 @@ static void load_vertices(const u32 *w0w1) {
     }
 }
 
+/* The tile's shift as a factor: 1-10 divide, 11-15 multiply */
+static float shift_factor(u8 shift) {
+    if (shift == 0) {
+        return 1.0f;
+    }
+    return shift <= 10 ? 1.0f / (float) (1 << shift) : (float) (1 << (16 - shift));
+}
+
+/* The header for the triangles that follow: the current texture, or plain colour. Returns
+   the texture (for the UVs), or NULL */
+static const Tile *set_header(DcTex *tex) {
+    const Tile *tile = &sTiles[sTexTile & 7];
+    DcTexKey key;
+    pvr_poly_cxt_t cxt;
+    pvr_poly_hdr_t hdr;
+
+    if (sTexOn) {
+        memset(&key, 0, sizeof(key));
+        key.src = sTmemSrc[tile->tmem & 511];
+        key.fmt = tile->fmt;
+        key.siz = tile->siz;
+        key.w = ((tile->lrs - tile->uls) >> 2) + 1;
+        key.h = ((tile->lrt - tile->ult) >> 2) + 1;
+        if (sTmemStride[tile->tmem & 511] != 0) {
+            key.stride = sTmemStride[tile->tmem & 511];
+        } else if (tile->line != 0) {
+            key.stride = (u16) (tile->line * 64u / (tile->siz == 3 ? 16u : (4u << tile->siz)));
+        } else {
+            key.stride = key.w;
+        }
+        if (tile->fmt == 2 && sTlut != NULL) {
+            key.tlut = sTlut + (tile->siz == 0 ? tile->palette * 16 : 0);
+        }
+        if (dc_tex_get(&key, tex)) {
+            const void *hk = (const void *) ((u32) tex->vram ^ (tile->cms << 4) ^ (tile->cmt << 6));
+
+            if (!sHdrSent || sHdrKey != hk) {
+                pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, tex->fmt, tex->w, tex->h, tex->vram, PVR_FILTER_BILINEAR);
+                cxt.gen.culling = PVR_CULLING_NONE;
+                cxt.txr.env = PVR_TXRENV_MODULATE;
+                cxt.txr.uv_flip = ((tile->cms & 1) ? PVR_UVFLIP_U : 0) | ((tile->cmt & 1) ? PVR_UVFLIP_V : 0);
+                cxt.txr.uv_clamp = ((tile->cms & 2) ? PVR_UVCLAMP_U : 0) | ((tile->cmt & 2) ? PVR_UVCLAMP_V : 0);
+                pvr_poly_compile(&hdr, &cxt);
+                pvr_prim(&hdr, sizeof(hdr));
+                sHdrKey = hk;
+                sHdrSent = 1;
+            }
+            return tile;
+        }
+        sTexMisses++;
+    }
+    if (!sHdrSent || sHdrKey != NULL) {
+        pvr_prim(&sHdr, sizeof(sHdr));
+        sHdrKey = NULL;
+        sHdrSent = 1;
+    }
+    return NULL;
+}
+
 static void triangle(int a, int b, int c) {
     const Vert *v[3] = { &sVerts[a & 15], &sVerts[b & 15], &sVerts[c & 15] };
     pvr_vertex_t pv;
+    DcTex tex;
+    const Tile *tile;
+    float fs = 1.0f, ft = 1.0f, os = 0.0f, ot = 0.0f, iw2 = 0.0f, ih2 = 0.0f;
     int k;
 
     for (k = 0; k < 3; k++) {
@@ -160,6 +254,15 @@ static void triangle(int a, int b, int c) {
         }
     }
     sTris++;
+    tile = set_header(&tex);
+    if (tile != NULL) {
+        fs = shift_factor(tile->shifts);
+        ft = shift_factor(tile->shiftt);
+        os = tile->uls / 4.0f;
+        ot = tile->ult / 4.0f;
+        iw2 = 1.0f / tex.w;
+        ih2 = 1.0f / tex.h;
+    }
     for (k = 0; k < 3; k++) {
         const float iw = 1.0f / v[k]->w;
 
@@ -167,7 +270,8 @@ static void triangle(int a, int b, int c) {
         pv.x = (v[k]->x * iw * sVpScale[0] + sVpTrans[0]) * SCALE;
         pv.y = (-v[k]->y * iw * sVpScale[1] + sVpTrans[1]) * SCALE;
         pv.z = iw;
-        pv.u = pv.v = 0.0f;
+        pv.u = tile != NULL ? (v[k]->s * fs - os) * iw2 : 0.0f;
+        pv.v = tile != NULL ? (v[k]->t * ft - ot) * ih2 : 0.0f;
         pv.argb = v[k]->argb;
         pv.oargb = 0;
         pvr_prim(&pv, sizeof(pv));
@@ -287,6 +391,69 @@ static void walk(const u32 *dl) {
             case F3D_CLEARGEOMETRYMODE:
                 sGeoMode &= ~w1;
                 break;
+            case F3D_TEXTURE:
+                sTexOn = (w0 & 0xFF) != 0;
+                sTexTile = (w0 >> 8) & 7;
+                sTexScaleS = (w1 >> 16) / 65536.0f;
+                sTexScaleT = (w1 & 0xFFFF) / 65536.0f;
+                break;
+            case RDP_SETTIMG:
+                sTimg = resolve(w1);
+                sTimgFmt = (w0 >> 21) & 7;
+                sTimgSiz = (w0 >> 19) & 3;
+                sTimgWidth = (w0 & 0xFFF) + 1;
+                break;
+            case RDP_SETTILE: {
+                Tile *t = &sTiles[(w1 >> 24) & 7];
+
+                t->fmt = (w0 >> 21) & 7;
+                t->siz = (w0 >> 19) & 3;
+                t->line = (w0 >> 9) & 0x1FF;
+                t->tmem = w0 & 0x1FF;
+                t->palette = (w1 >> 20) & 15;
+                t->cmt = (w1 >> 18) & 3;
+                t->maskt = (w1 >> 14) & 15;
+                t->shiftt = (w1 >> 10) & 15;
+                t->cms = (w1 >> 8) & 3;
+                t->masks = (w1 >> 4) & 15;
+                t->shifts = w1 & 15;
+                break;
+            }
+            case RDP_SETTILESIZE: {
+                Tile *t = &sTiles[(w1 >> 24) & 7];
+
+                t->uls = (w0 >> 12) & 0xFFF;
+                t->ult = w0 & 0xFFF;
+                t->lrs = (w1 >> 12) & 0xFFF;
+                t->lrt = w1 & 0xFFF;
+                break;
+            }
+            case RDP_LOADBLOCK: {
+                const u32 tmem = sTiles[(w1 >> 24) & 7].tmem & 511;
+
+                sTmemSrc[tmem] = sTimg;
+                sTmemStride[tmem] = 0;
+                break;
+            }
+            case RDP_LOADTILE: {
+                /* A rectangle of a wider image: its rows are the image's */
+                const u32 tmem = sTiles[(w1 >> 24) & 7].tmem & 511;
+                const u32 uls = ((w0 >> 12) & 0xFFF) >> 2, ult = (w0 & 0xFFF) >> 2;
+                const u32 bits = sTimgSiz == 3 ? 32 : (4u << sTimgSiz);
+
+                sTmemSrc[tmem] = sTimg != NULL ? (const u8 *) sTimg + (ult * sTimgWidth + uls) * bits / 8 : NULL;
+                sTmemStride[tmem] = sTimgWidth;
+                break;
+            }
+            case RDP_LOADTLUT: {
+                /* Entries go to TMEM 256 + index, one per 64-bit word */
+                const u32 tmem = sTiles[(w1 >> 24) & 7].tmem & 511;
+
+                if (tmem >= 256 && sTimg != NULL) {
+                    sTlut = (const u16 *) sTimg - (tmem - 256);
+                }
+                break;
+            }
             case RDP_SETPRIMCOLOR:
                 sPrim = w1;
                 break;
@@ -336,18 +503,21 @@ void dc_gfx_run_task(OSTask *task) {
     sVpScale[0] = 160.0f, sVpScale[1] = 120.0f, sVpScale[2] = 511.0f;
     sVpTrans[0] = 160.0f, sVpTrans[1] = 120.0f, sVpTrans[2] = 511.0f;
     sTris = sTrisDropped = 0;
+    sTexOn = 0;
+    sHdrSent = 0;
+    sTexMisses = 0;
+    dc_tex_new_frame();
 
     pvr_wait_ready();
     pvr_scene_begin();
     pvr_list_begin(PVR_LIST_OP_POLY);
-    pvr_prim(&sHdr, sizeof(sHdr));
     walk(dl);
     pvr_list_finish();
     pvr_scene_finish();
 
     frame++;
     if (frame == 30 || frame % 300 == 0) {
-        dc_log("gfx frame %u: %u triangles, %u dropped\n", (unsigned int) frame, (unsigned int) sTris,
-               (unsigned int) sTrisDropped);
+        dc_log("gfx frame %u: %u triangles, %u dropped, %u without their texture\n", (unsigned int) frame,
+               (unsigned int) sTris, (unsigned int) sTrisDropped, (unsigned int) sTexMisses);
     }
 }

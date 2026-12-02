@@ -297,9 +297,31 @@ Points to check:
   - the viewport (`G_MOVEMEM`).
 - **Triangles:** `G_TRI1`/`G_TRI4` with depth 1/w, scaled from 320x240 to 640x480.
 - **Background:** a fill of the colour buffer over the screen (`G_FILLRECT`).
+- **Textures (`dc_tex.c`):**
+  - **RDP state:** `G_SETTIMG`, `G_SETTILE`, `G_SETTILESIZE`, `G_LOADBLOCK`/`G_LOADTILE`
+    (what each TMEM address was loaded from), `G_LOADTLUT` (palettes), `G_TEXTURE` (scale and
+    tile; `s`/`t` scaled at vertex load as the RSP does, the tile's shift and origin applied
+    per triangle).
+  - **Formats:**
+
+    | N64 | PVR |
+    |---|---|
+    | RGBA16 | ARGB1555 |
+    | RGBA32, IA4/8/16, I4/8 | ARGB4444 |
+    | CI4/CI8 | ARGB1555, through their palette |
+
+    Power-of-two sizes, the extra filled from the edge.
+  - **Cache:** in VRAM, keyed by source, format and size, emptied at the next frame when full.
+  - **Modes:** wrap/mirror/clamp map to the PVR's repeat/flip/clamp; texels are modulated by
+    the vertex colour.
+  - **Texel layout, two kinds, told apart by address:**
+    - decompressed by the game (its pool): native u16/u32 elements, bytes in order;
+    - compiled in C as u32 arrays (in `.data`, `_etext`..`_edata`: the Rare logo...): the
+      N64 word layout, 16-bit element i at `[i ^ 1]`, byte i at `[i ^ 3]`.
+  - First result: the Rare logo, textured and in perspective.
 - **Still to do:**
-  - textures (`G_SETTIMG`/`G_LOADBLOCK`/`G_SETTILE`, the N64 formats);
-  - lighting;
+  - lighting (lit surfaces are modulated by a flat grey for now, so they look dark);
+  - a small non-power-of-two texture (20x3) that looks scrambled;
   - clipping (triangles behind the eye are dropped);
   - translucency and the combiner;
   - texture rectangles (2D: text, HUD, logos);
@@ -313,4 +335,5 @@ First image: the intro's first 3D object (about 18 s) in perspective, in the rig
 `dc/tools/shots/run_and_shoot.sh <seconds> <dir> <second>...` runs the disc in Flycast and
 captures **only Flycast's window** (`screencapture -l`, the window found by
 `dc/tools/shots/flycast_window.swift`, built into `build/dc/flycast_window` with
-`swiftc -O dc/tools/shots/flycast_window.swift -o build/dc/flycast_window`).
+`swiftc -O dc/tools/shots/flycast_window.swift -o build/dc/flycast_window`). It starts Flycast
+again when it fails while starting itself.

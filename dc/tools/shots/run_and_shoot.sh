@@ -5,9 +5,22 @@ set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 TOTAL=$1; OUT=$2; shift 2
 mkdir -p "$OUT"
-"$ROOT/toolchain/flycast/Flycast.app/Contents/MacOS/Flycast" -config config:Debug.SerialConsoleEnabled=yes \
-    "$ROOT/build/dc/disc/disc.gdi" > "$OUT/flycast.log" 2>&1 &
-PID=$!
+# Flycast now and then fails while starting itself ("Verify Failed"): retry until it boots
+for TRY in 1 2 3 4; do
+    "$ROOT/toolchain/flycast/Flycast.app/Contents/MacOS/Flycast" -config config:Debug.SerialConsoleEnabled=yes \
+        "$ROOT/build/dc/disc/disc.gdi" > "$OUT/flycast.log" 2>&1 &
+    PID=$!
+    WAITED=0
+    while [ $WAITED -lt 16 ] && ! grep -q "REIOS: Booting" "$OUT/flycast.log" 2>/dev/null \
+          && kill -0 "$PID" 2>/dev/null; do
+        sleep 0.5
+        WAITED=$((WAITED + 1))
+    done
+    grep -q "REIOS: Booting" "$OUT/flycast.log" && break
+    echo "Flycast did not boot (try $TRY)"
+    kill "$PID" 2>/dev/null
+    wait "$PID" 2>/dev/null
+done
 START=$(date +%s)
 for T in "$@"; do
     while [ $(( $(date +%s) - START )) -lt "$T" ]; do sleep 0.5; done

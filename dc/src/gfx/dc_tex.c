@@ -1,0 +1,199 @@
+/*
+ * ge007-dreamcast: N64 textures as PowerVR textures, converted once and cached in VRAM.
+ *
+ * Texel data is in one of two layouts:
+ *  - decompressed by the game (image.c, into its pool): 16- and 32-bit texels written as
+ *    native u16/u32, 8- and 4-bit ones as bytes (two texels a byte, the first in the high
+ *    nibble), so element i is at [i];
+ *  - compiled in C as u32 arrays (assets: the Rare logo, oddtextures...): each word keeps the
+ *    N64 order, so a 16-bit element i is at [i ^ 1] and a byte i at [i ^ 3].
+ * They are told apart by address: the C data is the program's .data (_etext.._edata).
+ * Palettes (CI) are RGBA16 entries, read the same way. Rows are padded as the tile's line
+ * says.
+ * Formats: RGBA16 -> ARGB1555; RGBA32, IA, I -> ARGB4444; CI4/CI8 through their palette ->
+ * ARGB1555. Sizes are rounded up to powers of two (the PVR's rule), the extra filled by
+ * repeating the edge.
+ */
+#include "../ultra/dc_ultra.h"
+#include <dc/pvr.h>
+#include "dc_tex.h"
+#include <malloc.h>
+
+#define CACHE_SIZE 512
+
+typedef struct {
+    DcTexKey key;
+    pvr_ptr_t vram;
+    u16 w, h; /* power-of-two size in VRAM */
+    u32 fmt;  /* PVR_TXRFMT_* */
+    u32 used; /* frame last used */
+} Entry;
+
+static Entry sCache[CACHE_SIZE];
+static int sCount;
+static int sFlush;
+static u32 sFrame;
+static u16 *sBuf; /* conversion scratch (malloc'd once: up to 1024x1024 texels) */
+
+/* The end of the program's code and of its initialized data (the linker's _etext, _edata;
+   KOS declares them with other types, so under names of our own) */
+extern char dc_text_end[] __asm__("_etext");
+extern char dc_data_end[] __asm__("_edata");
+
+/* TRUE if p is in the program's initialized data (assets compiled in C: N64 word layout) */
+static int in_c_data(const void *p) {
+    return (const char *) p >= dc_text_end && (const char *) p < dc_data_end;
+}
+
+static u16 pow2(u16 v) {
+    u16 p = 8;
+
+    while (p < v && p < 1024) {
+        p <<= 1;
+    }
+    return p;
+}
+
+static u16 rgba16_to_1555(u16 c) {
+    return (u16) (((c & 1) << 15) | (c >> 1));
+}
+
+static u16 to_4444(u32 r, u32 g, u32 b, u32 a) {
+    return (u16) (((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
+}
+
+/* Texel (x, y) of the source as ARGB, in the cache entry's PVR format */
+static u16 texel(const DcTexKey *k, int x, int y) {
+    const u8 *row;
+    const u32 bits = 4u << k->siz;
+    /* index flips for the N64 word layout (0 for the game's own) */
+    const int x16 = k->n64words ? 1 : 0, x8 = k->n64words ? 3 : 0;
+    const int p16 = k->tlut != NULL && in_c_data(k->tlut) ? 1 : 0;
+
+    if (x >= k->w) {
+        x = k->w - 1;
+    }
+    if (y >= k->h) {
+        y = k->h - 1;
+    }
+    row = (const u8 *) k->src + (u32) y * k->stride * bits / 8;
+    switch ((k->fmt << 2) | k->siz) {
+        case (0 << 2) | 2: /* RGBA16 */
+            return rgba16_to_1555(((const u16 *) row)[x ^ x16]);
+        case (0 << 2) | 3: { /* RGBA32 */
+            const u32 c = ((const u32 *) row)[x];
+
+            return to_4444(c >> 24, (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+        }
+        case (2 << 2) | 0: { /* CI4 */
+            const u32 i = (row[(x >> 1) ^ x8] >> ((x & 1) ? 0 : 4)) & 15;
+
+            return k->tlut != NULL ? rgba16_to_1555(k->tlut[i ^ p16]) : 0;
+        }
+        case (2 << 2) | 1: /* CI8 */
+            return k->tlut != NULL ? rgba16_to_1555(k->tlut[row[x ^ x8] ^ p16]) : 0;
+        case (3 << 2) | 0: { /* IA4: 3 bits intensity, 1 alpha */
+            const u32 v = (row[(x >> 1) ^ x8] >> ((x & 1) ? 0 : 4)) & 15;
+            const u32 i = (v >> 1) * 255 / 7;
+
+            return to_4444(i, i, i, (v & 1) ? 255 : 0);
+        }
+        case (3 << 2) | 1: { /* IA8 */
+            const u32 v = row[x ^ x8];
+
+            return to_4444((v >> 4) * 17, (v >> 4) * 17, (v >> 4) * 17, (v & 15) * 17);
+        }
+        case (3 << 2) | 2: { /* IA16 */
+            const u32 v = ((const u16 *) row)[x ^ x16];
+
+            return to_4444(v >> 8, v >> 8, v >> 8, v & 0xFF);
+        }
+        case (4 << 2) | 0: { /* I4 */
+            const u32 i = ((row[(x >> 1) ^ x8] >> ((x & 1) ? 0 : 4)) & 15) * 17;
+
+            return to_4444(i, i, i, i);
+        }
+        case (4 << 2) | 1: /* I8 */
+            return to_4444(row[x ^ x8], row[x ^ x8], row[x ^ x8], row[x ^ x8]);
+        default:
+            return 0xFFFF;
+    }
+}
+
+static u32 pvr_format(const DcTexKey *k) {
+    const int fs = (k->fmt << 2) | k->siz;
+
+    if (fs == ((0 << 2) | 2) || k->fmt == 2) {
+        return PVR_TXRFMT_ARGB1555;
+    }
+    return PVR_TXRFMT_ARGB4444;
+}
+
+void dc_tex_new_frame(void) {
+    sFrame++;
+    if (sFlush) {
+        int i;
+
+        for (i = 0; i < sCount; i++) {
+            pvr_mem_free(sCache[i].vram);
+        }
+        sCount = 0;
+        sFlush = 0;
+    }
+}
+
+int dc_tex_get(const DcTexKey *k, DcTex *out) {
+    Entry *e = NULL;
+    int i, x, y;
+
+    DcTexKey kk;
+
+    if (k->src == NULL || k->w == 0 || k->h == 0 || k->w > 1024 || k->h > 1024) {
+        return 0;
+    }
+    kk = *k;
+    kk.n64words = in_c_data(k->src);
+    k = &kk;
+    for (i = 0; i < sCount; i++) {
+        if (memcmp(&sCache[i].key, k, sizeof(*k)) == 0) {
+            e = &sCache[i];
+            break;
+        }
+    }
+    if (e == NULL) {
+        const u16 w = pow2(k->w), h = pow2(k->h);
+        static int logged;
+
+        if (logged++ < 12) {
+            dc_log("tex %08x %ux%u stride %u fmt %u siz %u tlut %08x\n", (unsigned int) k->src, k->w, k->h,
+                   k->stride, k->fmt, k->siz, (unsigned int) k->tlut);
+        }
+        pvr_ptr_t vram;
+
+        if (sBuf == NULL && (sBuf = memalign(32, 1024 * 1024 * 2)) == NULL) {
+            return 0;
+        }
+        if (sCount == CACHE_SIZE || (vram = pvr_mem_malloc((size_t) w * h * 2)) == NULL) {
+            sFlush = 1; /* full: emptied at the next frame */
+            return 0;
+        }
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                sBuf[y * w + x] = texel(k, x, y);
+            }
+        }
+        pvr_txr_load(sBuf, vram, (size_t) w * h * 2);
+        e = &sCache[sCount++];
+        e->key = *k;
+        e->vram = vram;
+        e->w = w;
+        e->h = h;
+        e->fmt = pvr_format(k);
+    }
+    e->used = sFrame;
+    out->vram = e->vram;
+    out->w = e->w;
+    out->h = e->h;
+    out->fmt = e->fmt | PVR_TXRFMT_NONTWIDDLED;
+    return 1;
+}
