@@ -14,7 +14,8 @@ typedef struct {
     u16 stride;        /* texels between rows */
     u8 fmt, siz;       /* G_IM_FMT_*, G_IM_SIZ_* */
     u8 n64words;       /* set by dc_tex_get: texels in the N64 word layout (C data) */
-    u8 pad;
+    u8 swapped;        /* set by dc_tex_get: odd rows pre-swapped for TMEM (decompressed) */
+    u8 pad;            /* CI: 1 for an IA16 palette (else RGBA16) */
 } DcTexKey;
 
 typedef struct {
@@ -24,6 +25,7 @@ typedef struct {
 } DcTex;
 
 void dc_tex_new_frame(void);
+void dc_tex_note_swapped(const void *p, u32 bytes);
 int dc_tex_get(const DcTexKey *key, DcTex *out);
 
 #endif

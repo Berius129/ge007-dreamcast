@@ -424,6 +424,16 @@ def objecthandler_2(text, path):
                     "    objheader->Switches = (struct ModelNode **)filedata;", path)
 
 
+@fix("src/game/image.c")
+def image_swapped_rows(text, path):
+    # texSwapAltRowBytes pre-swaps odd rows for TMEM: the PowerVR conversion undoes it for
+    # the regions reported here (dc/src/gfx/dc_tex.c); an upper bound of the region's size
+    return sub_once(text, "\tu32 *row = (u32 *)dst;\n\ts32 tmp;\n",
+                    "\tu32 *row = (u32 *)dst;\n\ts32 tmp;\n"
+                    "\t{ extern void dc_tex_note_swapped(const void *, u32); "
+                    "dc_tex_note_swapped(dst, (u32) (((width + 15) & ~15) * height * 4)); }\n", path)
+
+
 def main():
     root = sys.argv[1]
     for path, fn in FIXES:

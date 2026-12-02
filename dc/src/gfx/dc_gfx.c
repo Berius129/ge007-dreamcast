@@ -366,8 +366,16 @@ static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
         } else {
             key.stride = key.w;
         }
-        if (tile->fmt == 2 && sTlut != NULL) {
-            key.tlut = sTlut + (tile->siz == 0 ? tile->palette * 16 : 0);
+        {
+            /* With the TLUT mode on (other mode H, bits 14-15: 2 = RGBA16 palette, 3 = IA16),
+               4- and 8-bit textures are palette indices whatever their format says */
+            const u32 tlut_mode = (sOtherH >> 14) & 3;
+
+            if ((tile->fmt == 2 || (tlut_mode >= 2 && tile->siz <= 1)) && sTlut != NULL) {
+                key.fmt = 2;
+                key.tlut = sTlut + (tile->siz == 0 ? tile->palette * 16 : 0);
+                key.pad = tlut_mode == 3; /* IA16 entries */
+            }
         }
         if (dc_tex_get(&key, tex)) {
             hk->vram = tex->vram;

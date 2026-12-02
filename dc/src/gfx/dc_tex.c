@@ -45,6 +45,35 @@ static int in_c_data(const void *p) {
     return (const char *) p >= dc_text_end && (const char *) p < dc_data_end;
 }
 
+/* Textures the game decompressed have their odd rows pre-swapped for TMEM
+   (texSwapAltRowBytes: adjacent 32-bit words, or words two apart for 32-bit texels); it
+   reports each region here, and those rows are read with the swap undone */
+#define SWAPPED_MAX 1024
+static struct {
+    const u8 *start, *end;
+} sSwapped[SWAPPED_MAX];
+static int sSwappedNext, sSwappedCount;
+
+void dc_tex_note_swapped(const void *p, u32 bytes) {
+    sSwapped[sSwappedNext].start = p;
+    sSwapped[sSwappedNext].end = (const u8 *) p + bytes;
+    sSwappedNext = (sSwappedNext + 1) % SWAPPED_MAX;
+    if (sSwappedCount < SWAPPED_MAX) {
+        sSwappedCount++;
+    }
+}
+
+static int in_swapped(const void *p) {
+    int i;
+
+    for (i = 0; i < sSwappedCount; i++) {
+        if ((const u8 *) p >= sSwapped[i].start && (const u8 *) p < sSwapped[i].end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static u16 pow2(u16 v) {
     u16 p = 8;
 
@@ -62,12 +91,22 @@ static u16 to_4444(u32 r, u32 g, u32 b, u32 a) {
     return (u16) (((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
 }
 
+/* A palette entry: RGBA16 (ARGB1555) or, with an IA16 palette, intensity and alpha (4444) */
+static u16 lut_entry(const DcTexKey *k, u32 e) {
+    if (k->pad) {
+        return to_4444(e >> 8, e >> 8, e >> 8, e & 0xFF);
+    }
+    return rgba16_to_1555((u16) e);
+}
+
 /* Texel (x, y) of the source as ARGB, in the cache entry's PVR format */
 static u16 texel(const DcTexKey *k, int x, int y) {
     const u8 *row;
     const u32 bits = 4u << k->siz;
-    /* index flips for the N64 word layout (0 for the game's own) */
-    const int x16 = k->n64words ? 1 : 0, x8 = k->n64words ? 3 : 0;
+    /* index flips: the N64 word layout (C data), and odd rows pre-swapped for TMEM */
+    const int odd = k->swapped && (y & 1);
+    const int x16 = (k->n64words ? 1 : 0) ^ (odd ? 2 : 0), x8 = (k->n64words ? 3 : 0) ^ (odd ? 4 : 0);
+    const int x32 = odd ? 2 : 0;
     const int p16 = k->tlut != NULL && in_c_data(k->tlut) ? 1 : 0;
 
     if (x >= k->w) {
@@ -81,17 +120,17 @@ static u16 texel(const DcTexKey *k, int x, int y) {
         case (0 << 2) | 2: /* RGBA16 */
             return rgba16_to_1555(((const u16 *) row)[x ^ x16]);
         case (0 << 2) | 3: { /* RGBA32 */
-            const u32 c = ((const u32 *) row)[x];
+            const u32 c = ((const u32 *) row)[x ^ x32];
 
             return to_4444(c >> 24, (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
         }
         case (2 << 2) | 0: { /* CI4 */
             const u32 i = (row[(x >> 1) ^ x8] >> ((x & 1) ? 0 : 4)) & 15;
 
-            return k->tlut != NULL ? rgba16_to_1555(k->tlut[i ^ p16]) : 0;
+            return k->tlut != NULL ? lut_entry(k, k->tlut[i ^ p16]) : 0;
         }
         case (2 << 2) | 1: /* CI8 */
-            return k->tlut != NULL ? rgba16_to_1555(k->tlut[row[x ^ x8] ^ p16]) : 0;
+            return k->tlut != NULL ? lut_entry(k, k->tlut[row[x ^ x8] ^ p16]) : 0;
         case (3 << 2) | 0: { /* IA4: 3 bits intensity, 1 alpha */
             const u32 v = (row[(x >> 1) ^ x8] >> ((x & 1) ? 0 : 4)) & 15;
             const u32 i = (v >> 1) * 255 / 7;
@@ -123,7 +162,7 @@ static u16 texel(const DcTexKey *k, int x, int y) {
 static u32 pvr_format(const DcTexKey *k) {
     const int fs = (k->fmt << 2) | k->siz;
 
-    if (fs == ((0 << 2) | 2) || k->fmt == 2) {
+    if (fs == ((0 << 2) | 2) || (k->fmt == 2 && !k->pad)) {
         return PVR_TXRFMT_ARGB1555;
     }
     return PVR_TXRFMT_ARGB4444;
@@ -153,6 +192,7 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
     }
     kk = *k;
     kk.n64words = in_c_data(k->src);
+    kk.swapped = !kk.n64words && in_swapped(k->src);
     k = &kk;
     for (i = 0; i < sCount; i++) {
         if (memcmp(&sCache[i].key, k, sizeof(*k)) == 0) {
@@ -164,7 +204,7 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
         const u16 w = pow2(k->w), h = pow2(k->h);
         static int logged;
 
-        if (logged++ < 12) {
+        if (!k->n64words && logged++ < 16) { /* debug: textures from the game's pool */
             dc_log("tex %08x %ux%u stride %u fmt %u siz %u tlut %08x\n", (unsigned int) k->src, k->w, k->h,
                    k->stride, k->fmt, k->siz, (unsigned int) k->tlut);
         }
