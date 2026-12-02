@@ -60,6 +60,11 @@ void osSpTaskStartGo(OSTask *task) {
         dc_log("sp: %s task %u\n", type == M_GFXTASK ? "gfx" : type == M_AUDTASK ? "audio" : "other",
                (unsigned int) n[type]);
     }
+    if (task != NULL && task->t.type == M_GFXTASK) {
+        extern void dc_gfx_run_task(OSTask *task);
+
+        dc_gfx_run_task(task);
+    }
     dc_post_event(OS_EVENT_SP);
     if (task != NULL && task->t.type == M_GFXTASK) {
         dc_post_event(OS_EVENT_DP);

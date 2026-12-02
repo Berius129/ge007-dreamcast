@@ -39,7 +39,7 @@ python3 "$ROOT/dc/tools/gen_animsyms.py" "$OUT/anim_nm.txt" "$OUT/animsyms.ld" "
 mv "$OBJ/assets_animationtable_data.o" "$OUT/animationtable_data.o.ref"
 
 # 3. The port: libultra on KOS, the RNG, the entry point
-for f in "$ROOT"/dc/src/*.c "$ROOT"/dc/src/ultra/*.c "$OUT/anim_offsets.c"; do
+for f in "$ROOT"/dc/src/*.c "$ROOT"/dc/src/ultra/*.c "$ROOT"/dc/src/gfx/*.c "$OUT/anim_offsets.c"; do
     "$ROOT/dc/shim_cc.sh" "$f" "$OBJ/dc_$(basename "${f%.c}").o"
 done
 
