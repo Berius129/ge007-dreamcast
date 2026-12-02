@@ -281,3 +281,36 @@ The general rule for N64 data, as this showed:
 Points to check:
 - `gunfire.c:800` writes `((f32 *) stackpad2)[-8]` (a stack-layout trick);
 - other "first piece + placeholders" blocks, and buffers sized by IDO's frame layout.
+
+## Phase 3: drawing
+
+### The renderer (dc/src/gfx/dc_gfx.c)
+
+- **The lists:** GoldenEye's display lists use Fast3D's encoding plus Rare's `G_TRI4` (0xB1:
+  four triangles; 4-bit vertex indices, X and Y of each in `w1`, Z in `w0`; an all-zero
+  triangle is skipped). Walking the first frames' lists showed them followable, with 0
+  invalid addresses.
+- **Frames:** each graphics task (`osSpTaskStartGo`) is one PowerVR frame (KOS's `pvr_*`).
+- **On the CPU, what the RSP did:**
+  - the projection and modelview stack (`G_MTX`/`G_POPMTX`, from N64 16.16);
+  - the 16-vertex buffer in clip space (`G_VTX`);
+  - the viewport (`G_MOVEMEM`).
+- **Triangles:** `G_TRI1`/`G_TRI4` with depth 1/w, scaled from 320x240 to 640x480.
+- **Background:** a fill of the colour buffer over the screen (`G_FILLRECT`).
+- **Still to do:**
+  - textures (`G_SETTIMG`/`G_LOADBLOCK`/`G_SETTILE`, the N64 formats);
+  - lighting;
+  - clipping (triangles behind the eye are dropped);
+  - translucency and the combiner;
+  - texture rectangles (2D: text, HUD, logos);
+  - model data loaded from ROM, still big-endian.
+
+First image: the intro's first 3D object (about 18 s) in perspective, in the right place
+(the lit surfaces flat grey, vertex colours where unlit).
+
+### Screenshots
+
+`dc/tools/shots/run_and_shoot.sh <seconds> <dir> <second>...` runs the disc in Flycast and
+captures **only Flycast's window** (`screencapture -l`, the window found by
+`dc/tools/shots/flycast_window.swift`, built into `build/dc/flycast_window` with
+`swiftc -O dc/tools/shots/flycast_window.swift -o build/dc/flycast_window`).
