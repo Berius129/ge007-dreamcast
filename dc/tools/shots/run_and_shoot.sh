@@ -7,8 +7,11 @@ TOTAL=$1; OUT=$2; shift 2
 mkdir -p "$OUT"
 # Flycast now and then fails while starting itself ("Verify Failed"): retry until it boots
 for TRY in 1 2 3 4; do
-    "$ROOT/toolchain/flycast/Flycast.app/Contents/MacOS/Flycast" -config config:Debug.SerialConsoleEnabled=yes \
-        "$ROOT/build/dc/disc/disc.gdi" > "$OUT/flycast.log" 2>&1 &
+    # under a pseudo-terminal (pty_log.py): Flycast's console then goes out line by line, and
+    # nothing is lost in its buffer when the emulated machine stops
+    python3 "$ROOT/dc/tools/shots/pty_log.py" "$OUT/flycast.log" \
+        "$ROOT/toolchain/flycast/Flycast.app/Contents/MacOS/Flycast" \
+        -config config:Debug.SerialConsoleEnabled=yes "$ROOT/build/dc/disc/disc.gdi" < /dev/null > /dev/null 2>&1 &
     PID=$!
     WAITED=0
     while [ $WAITED -lt 16 ] && ! grep -q "REIOS: Booting" "$OUT/flycast.log" 2>/dev/null \
@@ -18,7 +21,7 @@ for TRY in 1 2 3 4; do
     done
     grep -q "REIOS: Booting" "$OUT/flycast.log" && break
     echo "Flycast did not boot (try $TRY)"
-    kill "$PID" 2>/dev/null
+    kill "$PID" 2>/dev/null; pkill -f "Flycast.app/Contents/MacOS/Flycast" 2>/dev/null
     wait "$PID" 2>/dev/null
 done
 START=$(date +%s)
@@ -37,6 +40,6 @@ for T in "$@"; do
     fi
 done
 while [ $(( $(date +%s) - START )) -lt "$TOTAL" ]; do sleep 0.5; done
-kill "$PID" 2>/dev/null
+kill "$PID" 2>/dev/null; pkill -f "Flycast.app/Contents/MacOS/Flycast" 2>/dev/null
 wait "$PID" 2>/dev/null
 echo done

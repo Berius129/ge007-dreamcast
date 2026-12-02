@@ -15,14 +15,14 @@
  * big-endian bytes where the game decompressed them. Rows are padded as the tile's line says.
  * Formats: RGBA16 -> ARGB1555; RGBA32, IA, I -> ARGB4444; CI4/CI8 through their palette ->
  * ARGB1555. Sizes are rounded up to powers of two (the PVR's rule), the extra filled by
- * repeating the edge.
+ * repeating the edge (or, for a power-of-two source under the minimum of 8, the texture).
  */
 #include "../ultra/dc_ultra.h"
 #include <dc/pvr.h>
 #include "dc_tex.h"
 #include <malloc.h>
 
-#define CACHE_SIZE 512
+#define CACHE_SIZE 512 /* also the size of sStale */
 
 typedef struct {
     DcTexKey key;
@@ -99,6 +99,36 @@ static int in_be(const void *p) {
         }
     }
     return 0;
+}
+
+/* A region the game is about to write textures into (its pool's free space): what was noted
+   or converted there is gone. Entries stop matching now, their VRAM is freed at the next
+   frame (the PVR may still be drawing the last one) */
+#ifndef DC_TEX_FORGET_OFF
+#define DC_TEX_FORGET_OFF 0
+#endif
+static u8 sStale[512];
+
+void dc_tex_forget(const void *p, u32 bytes) {
+    const u8 *lo = p, *hi = (const u8 *) p + bytes;
+    int i;
+
+    if (DC_TEX_FORGET_OFF) {
+        return;
+    }
+    for (i = 0; i < sSwappedCount; i++) {
+        if (sSwapped[i].start >= lo && sSwapped[i].start < hi) {
+            sSwapped[i].start = sSwapped[i].end = NULL;
+        }
+    }
+    for (i = 0; i < sCount; i++) {
+        const u8 *src = sCache[i].key.src;
+
+        if (src >= lo && src < hi) {
+            sCache[i].key.src = NULL; /* never matches: dc_tex_get needs a source */
+            sStale[i] = 1;
+        }
+    }
 }
 
 static int in_swapped(const void *p) {
@@ -225,7 +255,21 @@ static u32 pvr_format(const DcTexKey *k) {
 }
 
 void dc_tex_new_frame(void) {
+    int j;
+
     sFrame++;
+    /* stale entries: freed, the last ones moved into their places */
+    for (j = 0; j < sCount && !sFlush;) {
+        if (sStale[j]) {
+            pvr_mem_free(sCache[j].vram);
+            sCount--;
+            sCache[j] = sCache[sCount];
+            sStale[j] = sStale[sCount];
+            sStale[sCount] = 0;
+        } else {
+            j++;
+        }
+    }
     if (sFlush) {
         int i;
 
@@ -234,6 +278,7 @@ void dc_tex_new_frame(void) {
         }
         sCount = 0;
         sFlush = 0;
+        memset(sStale, 0, sizeof(sStale));
     }
 }
 
@@ -274,9 +319,15 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
             sFlush = 1; /* full: emptied at the next frame */
             return 0;
         }
-        for (y = 0; y < h; y++) {
-            for (x = 0; x < w; x++) {
-                sBuf[y * w + x] = texel(k, x, y);
+        /* Past the source's size: a power-of-two source smaller than the PVR's minimum (8)
+           repeats itself, so a tiled texture keeps its period; any other repeats its edge */
+        {
+            const int rx = (k->w & (k->w - 1)) == 0, ry = (k->h & (k->h - 1)) == 0;
+
+            for (y = 0; y < h; y++) {
+                for (x = 0; x < w; x++) {
+                    sBuf[y * w + x] = texel(k, rx ? x % k->w : x, ry ? y % k->h : y);
+                }
             }
         }
         pvr_txr_load(sBuf, vram, (size_t) w * h * 2);

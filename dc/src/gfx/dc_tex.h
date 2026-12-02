@@ -28,6 +28,7 @@ typedef struct {
 void dc_tex_new_frame(void);
 void dc_tex_note_swapped(const void *p, u32 bytes);
 void dc_tex_note_be(const void *p, u32 bytes);
+void dc_tex_forget(const void *p, u32 bytes);
 int dc_tex_get(const DcTexKey *key, DcTex *out);
 
 #endif

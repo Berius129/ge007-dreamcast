@@ -419,8 +419,9 @@ def objecthandler_2(text, path):
     # Model files come from ROM big-endian: made native (dc/src/gfx/dc_model.c) before the
     # game computes its tables and turns the offsets into pointers
     return sub_once(text, "    objheader->Switches = (struct ModelNode **)filedata;",
-                    "    { extern void dc_swap_model(void *, s32, s32); "
-                    "dc_swap_model(filedata, objheader->numSwitches, objheader->numtextures); }\n"
+                    "    { extern void dc_swap_model(void *, s32, s32, s32); extern s32 dc_ob_loaded_size(char *); "
+                    "dc_swap_model(filedata, objheader->numSwitches, objheader->numtextures, "
+                    "dc_ob_loaded_size((char *) name)); }\n"
                     "    objheader->Switches = (struct ModelNode **)filedata;", path)
 
 
@@ -462,6 +463,67 @@ def language_offsets(text, path):
     # strings (bytes). The offset is made native where it is read
     return sub_once(text, "u32 textslot_offset = textbank_ptr[slotID & 0x03FF];",
                     "u32 textslot_offset = __builtin_bswap32(textbank_ptr[slotID & 0x03FF]);", path)
+
+
+@fix("src/game/image.c")
+def image_forget(text, path):
+    # The pool's free space is about to hold a new texture: what dc_tex.c noted or converted
+    # there (from textures the pool held before) is stale
+    return sub_once(text, "            if (iszlib) {",
+                    "            { extern void dc_tex_forget(const void *, u32); "
+                    "dc_tex_forget(pool->leftpos, (u32) ((u8 *) pool->rightpos - pool->leftpos)); }\n"
+                    "            if (iszlib) {", path)
+
+
+@fix("src/game/blood_animation.c")
+def blood_end(text, path):
+    # die_blood_image_end marks where the blood animation's data ends, by its address: IDO
+    # put it in .data right after the images; GCC puts a variable set to zero in .bss
+    return sub_once(text, "u8 die_blood_image_end = 0;",
+                    "u8 die_blood_image_end __attribute__((section(\".data\"))) = 0;", path)
+
+
+@fix("src/game/ob.c")
+def ob_loaded_size(text, path):
+    # The size of a file as loaded (decompressed), for the model converter (dc_model.c): it
+    # must not touch anything past the file's end
+    if "dc_ob_loaded_size" in text:
+        return text
+    return text + """
+s32 dc_ob_loaded_size(char *name)
+{
+    return resource_lookup_data_array[fileGetIndex(name)].poolRemaining;
+}
+"""
+
+
+@fix("src/bondconstants.h")
+def signed_enums(text, path):
+    # IDO's enums are signed ints; GCC makes an enum unsigned when it has no negative values
+    # (or holds constants past INT_MAX), and then checks like "body < 0" (the end of the intro's
+    # cast table, -1) or "head >= 0" never hold the way the game expects. Same values, as ints:
+    # HEADS' 0xFFFFFFFF / 0xFFFFFF9F are -1 / -97, and BODIES gets a negative member at its end
+    text = sub_once(text, "HEAD_FIXED        = 0xFFFFFFFF,", "HEAD_FIXED        = -1,", path)
+    text = sub_once(text, "HEAD_RANDOM       = 0xFFFFFF9F", "HEAD_RANDOM       = -97", path)
+    return sub_once(text, "        BODIES_MAX\n    } BODIES;",
+                    "        BODIES_MAX,\n        BODY_DC_SIGNED = -1 /* makes the enum signed, as IDO's */\n    } BODIES;",
+                    path)
+
+
+def report_hangs(text, path):
+    # The game stops itself on bad data with an empty endless loop (a read past a file's end,
+    # a zlib or texture format error). Here such a loop would starve every other thread, so
+    # it reports where it is and then sleeps (dc/src/dc_main.c)
+    decl = "void dc_hang(const char *, int);\n"
+    new, n = re.subn(r"while\s*\(\s*(?:1|TRUE)\s*\)\s*\{\s*\}\s*;?",
+                     'dc_hang("' + path + '", __LINE__);', text)
+    if n == 0:
+        return text
+    return decl + new
+
+
+for _hang_path in ("src/game/ob.c", "src/game/zlib.c", "src/game/image.c"):
+    fix(_hang_path)(report_hangs)
 
 
 def main():

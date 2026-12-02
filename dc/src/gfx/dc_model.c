@@ -11,7 +11,8 @@
  *   - vertices (six s16 then four bytes; collision vertices: a pointer at 8);
  *   - display lists, word by word up to G_ENDDL, following G_DL calls inside the file; the
  *     texels they point at in the file stay big-endian (reported to dc_tex.c).
- * Shared structures are converted once (a set of visited file offsets).
+ * Shared structures are converted once (a set of visited file offsets). Nothing past the
+ * file's end (its size as loaded) is touched: what follows it in memory belongs to others.
  */
 #include "../ultra/dc_ultra.h"
 #include "../dc_endian.h"
@@ -28,6 +29,7 @@ enum {
 };
 
 static u8 *sFile;
+static u32 sSize; /* the file's size as loaded: nothing past it is touched */
 static u32 sSeen[SEEN_SLOTS]; /* file offset + 1 of everything converted (0: empty) */
 
 /* TRUE if this file offset was converted already (kind keeps different structures that
@@ -53,18 +55,24 @@ static int seen(u32 off, u32 kind) {
 static void sw16(u32 off) {
     u16 *p = (u16 *) (sFile + off);
 
+    if (off + 2 > sSize) {
+        return;
+    }
     *p = dc_bswap16(*p);
 }
 
 static void sw32(u32 off) {
     u32 *p = (u32 *) (sFile + off);
 
+    if (off + 4 > sSize) {
+        return;
+    }
     *p = dc_bswap32(*p);
 }
 
 /* A file pointer (already native) as a file offset; FALSE for NULL or out of the file */
 static int offset_of(u32 ptr, u32 *off) {
-    if (ptr < VMA || ptr - VMA >= MAX_FILE) {
+    if (ptr < VMA || ptr - VMA >= sSize) {
         return 0;
     }
     *off = ptr - VMA;
@@ -72,7 +80,7 @@ static int offset_of(u32 ptr, u32 *off) {
 }
 
 static u32 word(u32 off) {
-    return *(const u32 *) (sFile + off);
+    return off + 4 <= sSize ? *(const u32 *) (sFile + off) : 0;
 }
 
 static void words(u32 off, int n) {
@@ -112,7 +120,7 @@ static void display_list(u32 ptr, int depth) {
     for (;;) {
         u32 w0, w1;
 
-        if (off + 8 > MAX_FILE) {
+        if (off + 8 > sSize) {
             return;
         }
         sw32(off), sw32(off + 4);
@@ -279,10 +287,17 @@ static void node(u32 ptr, int depth) {
 }
 
 /* Called before the game relocates the file (objecthandler_2.c) */
-void dc_swap_model(void *file, s32 numSwitches, s32 numTextures) {
+void dc_swap_model(void *file, s32 numSwitches, s32 numTextures, s32 size) {
     u32 i, root;
 
     sFile = file;
+    sSize = size > 0 && size <= MAX_FILE ? (u32) size : MAX_FILE;
+    if (numSwitches < 0 || numTextures < 0 || (u32) numSwitches * 4 + (u32) numTextures * 12 >= sSize) {
+        /* tables bigger than the file: the header does not describe it */
+        dc_log("dc_swap_model: file %08x size %d: %d switches, %d textures? left as is\n", (unsigned int) file,
+               (int) size, (int) numSwitches, (int) numTextures);
+        return;
+    }
     memset(sSeen, 0, sizeof(sSeen));
     for (i = 0; i < (u32) numSwitches; i++) {
         sw32(i * 4);

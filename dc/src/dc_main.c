@@ -195,3 +195,13 @@ void abort(void) {
         thd_sleep(1000);
     }
 }
+
+/* Where the game would stop itself for good (an empty endless loop on bad data: see
+   report_hangs in dc/tools/fixups.py): reported, then this thread sleeps for ever */
+void dc_hang(const char *file, int line) {
+    dc_log("game stopped itself: %s:%d (called from %08x)\n", file, line,
+           (unsigned int) __builtin_return_address(0));
+    for (;;) {
+        thd_sleep(1000);
+    }
+}

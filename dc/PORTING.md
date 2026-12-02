@@ -405,6 +405,25 @@ Colours and 2D, second pass:
   retraces; the SP/DP completions it refuses are sent again at the next retrace, else the
   game waits forever for the frame to finish.
 
+Intro sequence and stability:
+
+- **Blood animation:** `die_blood_image_end` marks the end of the blood data by its address;
+  GCC put it (a variable set to zero) in `.bss`, so the animation never ended. A fixup keeps
+  it in `.data`, right after the images.
+- **Signed enums:** IDO's enums are signed ints. GCC makes an enum unsigned without negative
+  values (or with constants past `INT_MAX`): the end of the intro cast table (`body < 0`) was
+  never seen. `BODIES` and `HEADS` are made signed by fixups.
+- **Model converter bounds:** `dc_swap_model` gets the file's size as loaded and touches
+  nothing past it; headers whose tables do not fit are left alone (logged).
+- **Texture pool reuse:** before the game decompresses a texture into its pool, what
+  `dc_tex.c` noted or converted in the pool's free space is dropped (`dc_tex_forget`).
+- **Small textures:** a power-of-two texture under the PVR's minimum size (8) is repeated,
+  not padded with its edge, so tiled textures keep their period.
+- **Self-hangs:** the game's empty endless loops on bad data (`ob.c`, `zlib.c`, `image.c`)
+  call `dc_hang`, which logs where and sleeps instead of starving every thread.
+- **Console log:** `run_and_shoot.sh` runs Flycast under a pseudo-terminal
+  (`dc/tools/shots/pty_log.py`), so nothing is lost in its buffer when the machine stops.
+
 ### Screenshots
 
 `dc/tools/shots/run_and_shoot.sh <seconds> <dir> <second>...` runs the disc in Flycast and
