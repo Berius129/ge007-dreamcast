@@ -9,11 +9,13 @@
  *     (u16 opcode, five u32 pointers) and its record, by opcode, with the record's own
  *     layout (u16/s16 fields swapped as halves, u32/f32/pointers as words, bytes left);
  *   - vertices (six s16 then four bytes; collision vertices: a pointer at 8);
- *   - display lists, word by word up to G_ENDDL, following G_DL calls inside the file.
+ *   - display lists, word by word up to G_ENDDL, following G_DL calls inside the file; the
+ *     texels they point at in the file stay big-endian (reported to dc_tex.c).
  * Shared structures are converted once (a set of visited file offsets).
  */
 #include "../ultra/dc_ultra.h"
 #include "../dc_endian.h"
+#include "dc_tex.h"
 
 #define VMA 0x05000000u
 #define SEEN_SLOTS 8192
@@ -117,6 +119,13 @@ static void display_list(u32 ptr, int depth) {
         w0 = word(off), w1 = word(off + 4);
         if ((w0 >> 24) == 0xB8) { /* G_ENDDL */
             return;
+        }
+        if ((w0 >> 24) == 0xFD) { /* G_SETTIMG into the file: its texels stay big-endian */
+            u32 t;
+
+            if (offset_of(w1, &t)) {
+                dc_tex_note_be(sFile + t, 4096);
+            }
         }
         if ((w0 >> 24) == 0x06) { /* G_DL: a call or a branch within the file */
             display_list(w1, depth + 1);

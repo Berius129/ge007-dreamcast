@@ -434,6 +434,36 @@ def image_swapped_rows(text, path):
                     "dc_tex_note_swapped(dst, (u32) (((width + 15) & ~15) * height * 4)); }\n", path)
 
 
+@fix("src/game/tex.c")
+def tex_bytes(text, path):
+    # texLoadFromGdl (rewrites model and room display lists, expanding their texture
+    # references) dispatches on each command's byte 0 in N64 order: byte 3 of the native word
+    text = text.replace("switch (*(u8 *)in)", "switch (((u8 *)in)[0])")
+    return gfx_byte_reads(text, path, [r"\(\(u8 \*\)in\)\[(\d)\]"])
+
+
+@fix("src/game/textrelated.c")
+def textrelated_fonts(text, path):
+    # The two fonts come from ROM big-endian: the kerning table (13 * 13 s32) and the 94
+    # glyph records (six s32/pointer words each) made native right after each copy, before
+    # their pixel data offsets become pointers; the pixel data (bytes) stays as it is
+    for name in ("ptrFontBankGothic", "ptrFontZurichBold"):
+        seg = "fontbankgothic" if name == "ptrFontBankGothic" else "fontzurichbold"
+        old = f"romCopy({name}, (void *) &_{seg}SegmentRomStart, len);"
+        text = sub_once(text, old,
+                        old + f" {{ extern void dc_swap_words(void *, int); dc_swap_words({name}, 13 * 13 + 94 * 6); }}",
+                        path)
+    return text
+
+
+@fix("src/game/language.c")
+def language_offsets(text, path):
+    # The text banks come from ROM as they are: a table of big-endian u32 offsets, then the
+    # strings (bytes). The offset is made native where it is read
+    return sub_once(text, "u32 textslot_offset = textbank_ptr[slotID & 0x03FF];",
+                    "u32 textslot_offset = __builtin_bswap32(textbank_ptr[slotID & 0x03FF]);", path)
+
+
 def main():
     root = sys.argv[1]
     for path, fn in FIXES:

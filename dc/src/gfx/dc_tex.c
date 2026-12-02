@@ -7,9 +7,12 @@
  *    nibble), so element i is at [i];
  *  - compiled in C as u32 arrays (assets: the Rare logo, oddtextures...): each word keeps the
  *    N64 order, so a 16-bit element i is at [i ^ 1] and a byte i at [i ^ 3].
- * They are told apart by address: the C data is the program's .data (_etext.._edata).
- * Palettes (CI) are RGBA16 entries, read the same way. Rows are padded as the tile's line
- * says.
+ *  - inside a model file (its display lists point there), as the ROM has it: big-endian.
+ * They are told apart by address: the C data is the program's .data (_etext.._edata); the
+ * game reports what it decompresses (dc_tex_note_swapped), the model converter what is in
+ * its files (dc_tex_note_be).
+ * Palettes (CI) are RGBA16 or IA16 entries: in C data in the N64 word layout too, and as
+ * big-endian bytes where the game decompressed them. Rows are padded as the tile's line says.
  * Formats: RGBA16 -> ARGB1555; RGBA32, IA, I -> ARGB4444; CI4/CI8 through their palette ->
  * ARGB1555. Sizes are rounded up to powers of two (the PVR's rule), the extra filled by
  * repeating the edge.
@@ -63,6 +66,41 @@ void dc_tex_note_swapped(const void *p, u32 bytes) {
     }
 }
 
+/* Texels inside model files (their display lists point at them): left as the ROM has them,
+   big-endian; each SETTIMG that points into a file notes a TMEM's worth (4KB) here */
+#define BE_MAX 1024
+static struct {
+    const u8 *start, *end;
+} sBe[BE_MAX];
+static int sBeNext, sBeCount;
+
+void dc_tex_note_be(const void *p, u32 bytes) {
+    int i;
+
+    for (i = 0; i < sBeCount; i++) {
+        if (sBe[i].start == p) {
+            return;
+        }
+    }
+    sBe[sBeNext].start = p;
+    sBe[sBeNext].end = (const u8 *) p + bytes;
+    sBeNext = (sBeNext + 1) % BE_MAX;
+    if (sBeCount < BE_MAX) {
+        sBeCount++;
+    }
+}
+
+static int in_be(const void *p) {
+    int i;
+
+    for (i = 0; i < sBeCount; i++) {
+        if ((const u8 *) p >= sBe[i].start && (const u8 *) p < sBe[i].end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int in_swapped(const void *p) {
     int i;
 
@@ -99,6 +137,25 @@ static u16 lut_entry(const DcTexKey *k, u32 e) {
     return rgba16_to_1555((u16) e);
 }
 
+/* Palette entry i: in C data each word keeps the N64 order (the u16 at address ^ 2); the
+   game writes the palettes it decompresses as big-endian bytes (image.c) */
+static u32 lut_read(const DcTexKey *k, u32 i) {
+    const u16 *p = k->tlut + i;
+
+    if (in_c_data(p)) {
+        return *(const u16 *) ((u32) p ^ 2);
+    }
+    return (u16) ((((const u8 *) p)[0] << 8) | ((const u8 *) p)[1]);
+}
+
+/* 16-bit element x of a row */
+static u32 rd16(const DcTexKey *k, const u8 *row, int x, int x16) {
+    if (k->be) {
+        return (u32) ((row[x * 2] << 8) | row[x * 2 + 1]);
+    }
+    return ((const u16 *) row)[x ^ x16];
+}
+
 /* Texel (x, y) of the source as ARGB, in the cache entry's PVR format */
 static u16 texel(const DcTexKey *k, int x, int y) {
     const u8 *row;
@@ -107,7 +164,6 @@ static u16 texel(const DcTexKey *k, int x, int y) {
     const int odd = k->swapped && (y & 1);
     const int x16 = (k->n64words ? 1 : 0) ^ (odd ? 2 : 0), x8 = (k->n64words ? 3 : 0) ^ (odd ? 4 : 0);
     const int x32 = odd ? 2 : 0;
-    const int p16 = k->tlut != NULL && in_c_data(k->tlut) ? 1 : 0;
 
     if (x >= k->w) {
         x = k->w - 1;
@@ -118,19 +174,19 @@ static u16 texel(const DcTexKey *k, int x, int y) {
     row = (const u8 *) k->src + (u32) y * k->stride * bits / 8;
     switch ((k->fmt << 2) | k->siz) {
         case (0 << 2) | 2: /* RGBA16 */
-            return rgba16_to_1555(((const u16 *) row)[x ^ x16]);
+            return rgba16_to_1555((u16) rd16(k, row, x, x16));
         case (0 << 2) | 3: { /* RGBA32 */
-            const u32 c = ((const u32 *) row)[x ^ x32];
+            const u32 c = k->be ? __builtin_bswap32(((const u32 *) row)[x]) : ((const u32 *) row)[x ^ x32];
 
             return to_4444(c >> 24, (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
         }
         case (2 << 2) | 0: { /* CI4 */
             const u32 i = (row[(x >> 1) ^ x8] >> ((x & 1) ? 0 : 4)) & 15;
 
-            return k->tlut != NULL ? lut_entry(k, k->tlut[i ^ p16]) : 0;
+            return k->tlut != NULL ? lut_entry(k, lut_read(k, i)) : 0;
         }
         case (2 << 2) | 1: /* CI8 */
-            return k->tlut != NULL ? lut_entry(k, k->tlut[row[x ^ x8] ^ p16]) : 0;
+            return k->tlut != NULL ? lut_entry(k, lut_read(k, row[x ^ x8])) : 0;
         case (3 << 2) | 0: { /* IA4: 3 bits intensity, 1 alpha */
             const u32 v = (row[(x >> 1) ^ x8] >> ((x & 1) ? 0 : 4)) & 15;
             const u32 i = (v >> 1) * 255 / 7;
@@ -143,7 +199,7 @@ static u16 texel(const DcTexKey *k, int x, int y) {
             return to_4444((v >> 4) * 17, (v >> 4) * 17, (v >> 4) * 17, (v & 15) * 17);
         }
         case (3 << 2) | 2: { /* IA16 */
-            const u32 v = ((const u16 *) row)[x ^ x16];
+            const u32 v = rd16(k, row, x, x16);
 
             return to_4444(v >> 8, v >> 8, v >> 8, v & 0xFF);
         }
@@ -193,6 +249,7 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
     kk = *k;
     kk.n64words = in_c_data(k->src);
     kk.swapped = !kk.n64words && in_swapped(k->src);
+    kk.be = !kk.n64words && !kk.swapped && in_be(k->src);
     k = &kk;
     for (i = 0; i < sCount; i++) {
         if (memcmp(&sCache[i].key, k, sizeof(*k)) == 0) {
@@ -204,9 +261,9 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
         const u16 w = pow2(k->w), h = pow2(k->h);
         static int logged;
 
-        if (!k->n64words && logged++ < 16) { /* debug: textures from the game's pool */
-            dc_log("tex %08x %ux%u stride %u fmt %u siz %u tlut %08x\n", (unsigned int) k->src, k->w, k->h,
-                   k->stride, k->fmt, k->siz, (unsigned int) k->tlut);
+        if (logged++ < 24) { /* debug: the first textures converted */
+            dc_log("tex %08x %ux%u stride %u fmt %u siz %u tlut %08x cdata %d swapped %d be %d\n", (unsigned int) k->src,
+                   k->w, k->h, k->stride, k->fmt, k->siz, (unsigned int) k->tlut, k->n64words, k->swapped, k->be);
         }
         pvr_ptr_t vram;
 

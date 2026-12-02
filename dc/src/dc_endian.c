@@ -73,3 +73,13 @@ u16 dc_be16(const void *p) {
 
     return (u16) ((b[0] << 8) | b[1]);
 }
+
+/* n big-endian 32-bit words at p made native (tables of s32 and offsets: the fonts) */
+void dc_swap_words(void *p, int n) {
+    u32 *w = p;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        w[i] = dc_bswap32(w[i]);
+    }
+}

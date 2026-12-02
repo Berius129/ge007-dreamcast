@@ -99,6 +99,7 @@ static void *vi_thread(void *param) {
                        (unsigned int) (osGetCount() - copy_of_osgetcount_value_1));
             }
         }
+        dc_retry_events();
         if (sViMq != NULL && count % sViEvery == 0) {
             osSendMesg(sViMq, sViMsg, OS_MESG_NOBLOCK);
         }

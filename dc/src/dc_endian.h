@@ -15,4 +15,7 @@ static inline unsigned int dc_bswap32(unsigned int v) {
 /* The music sequence table (music.c): entries 0 = the header only, 1 = the whole table */
 void dc_swap_seq_bank(void *p, int entries);
 
+/* n big-endian 32-bit words made native */
+void dc_swap_words(void *p, int n);
+
 #endif

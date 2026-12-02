@@ -212,6 +212,21 @@ void dc_thread_report(void) {
             dc_log("  t%d pc %08x pr %08x sp %08x [%08x-%08x]%s\n", (int) sThreads[i].t->id,
                    (unsigned int) kt->context.pc, (unsigned int) kt->context.pr, (unsigned int) sp,
                    (unsigned int) lo, (unsigned int) hi, sp < lo || sp > hi ? " !" : "");
+            { /* code addresses on its stack: the calls it is in (resolve with sh-elf-addr2line) */
+                extern char dc_text_end_t[] __asm__("_etext");
+                const u32 *w = (const u32 *) sp;
+                char line[200];
+                int n = 0, j, len = 0;
+
+                for (j = 0; j < 256 && (u32) &w[j] < hi && n < 14; j++) {
+                    if (w[j] >= 0x8C010000 && w[j] < (u32) dc_text_end_t) {
+                        len += sprintf(line + len, " %08x", (unsigned int) w[j]);
+                        n++;
+                    }
+                }
+                line[len] = 0;
+                dc_log("    stack%s\n", line);
+            }
         }
     }
 }
@@ -359,9 +374,28 @@ void osSetEventMesg(OSEvent e, OSMesgQueue *mq, OSMesg msg) {
     }
 }
 
+/* Events whose message did not fit in a full queue (the SP and DP ones must not be lost: the
+   scheduler waits for them to finish a task, while a long frame fills its queue with
+   retraces); sent again at the next retrace (dc_retry_events) */
+static volatile u32 sPendingEvents;
+
 void dc_post_event(OSEvent e) {
     if (e < MAX_EVENTS && sEvents[e].mq != NULL) {
-        osSendMesg(sEvents[e].mq, sEvents[e].msg, OS_MESG_NOBLOCK);
+        if (osSendMesg(sEvents[e].mq, sEvents[e].msg, OS_MESG_NOBLOCK) != 0 && e != OS_EVENT_VI) {
+            sPendingEvents |= 1u << e;
+        }
+    }
+}
+
+/* Called by the VI thread before its retrace message */
+void dc_retry_events(void) {
+    OSEvent e;
+
+    for (e = 0; e < MAX_EVENTS && sPendingEvents != 0; e++) {
+        if ((sPendingEvents & (1u << e)) && sEvents[e].mq != NULL &&
+            osSendMesg(sEvents[e].mq, sEvents[e].msg, OS_MESG_NOBLOCK) == 0) {
+            sPendingEvents &= ~(1u << e);
+        }
     }
 }
 

@@ -360,6 +360,27 @@ Points to check:
   640 / the width `G_SETCIMG` gives.
 - **Result:** the gun barrel screen's full-screen image with its gradient, and translucent 2D
   over it.
+- **Models from ROM (`dc_model.c`):** `load_object_fill_header` decompresses a model file and
+  the game turns its offsets into pointers. `dc_swap_model` runs first and makes the file
+  native:
+  - the switch and texture tables;
+  - the node tree (24 opcodes, each record with its own layout), following every field that
+    names a node;
+  - vertices (collision ones with a pointer at 8);
+  - display lists word by word.
+
+  Shared structures are converted once.
+- **Model textures:**
+  - **The rewriter:** the game rewrites a model's display lists when it loads them
+    (`texLoadFromGdl` in `tex.c`, also used for rooms), expanding its texture references into
+    load commands. It dispatched on each command's byte 0 in N64 order, so it recognized
+    none; with byte 3 of the native word, the textures come out as CI with their palettes,
+    as the game sets them.
+  - **TLUT mode:** with it on (other mode H, `TT_RGBA16`/`TT_IA16`), 4- and 8-bit textures
+    are palette indices whatever their format says; IA16 palettes convert as
+    intensity/alpha.
+  - **Odd rows:** textures the game decompresses have their odd rows pre-swapped for TMEM
+    (`texSwapAltRowBytes`). It reports each region, and the conversion undoes the swap there.
 - **Still to do:**
   - clipping (triangles behind the eye are dropped);
   - translucency and the combiner;
@@ -368,6 +389,21 @@ Points to check:
 
 First image: the intro's first 3D object (about 18 s) in perspective, in the right place
 (the lit surfaces flat grey, vertex colours where unlit).
+
+Colours and 2D, second pass:
+
+- **Blender:** without `FORCE_BL` (or the translucent Z mode) the RDP blends only at polygon
+  edges (anti-aliasing, e.g. `G_RM_AA_OPA_SURF`), so those polygons go in the opaque list.
+- **Palettes:** `LOADTLUT` reads from the image at `(uls, ult)` like a tile load; GoldenEye
+  keeps a texture's palette in the same image, after its texels and smaller levels. The
+  palettes the game decompresses are big-endian bytes (`image.c`).
+- **Texels inside model files** (display lists pointing into the file) stay big-endian:
+  `dc_swap_model` reports each such `SETTIMG` to `dc_tex.c`.
+- **Text:** the fonts (kerning table and glyph records) and the language banks' offset
+  tables come from ROM big-endian (fixups in `textrelated.c` and `language.c`).
+- **SP/DP events:** a long frame (many new textures) can fill the scheduler's queue with
+  retraces; the SP/DP completions it refuses are sent again at the next retrace, else the
+  game waits forever for the frame to finish.
 
 ### Screenshots
 

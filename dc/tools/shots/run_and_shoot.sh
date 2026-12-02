@@ -22,8 +22,13 @@ for TRY in 1 2 3 4; do
     wait "$PID" 2>/dev/null
 done
 START=$(date +%s)
+START_MS=$(perl -MTime::HiRes=time -e 'printf "%d", time * 1000')
 for T in "$@"; do
-    while [ $(( $(date +%s) - START )) -lt "$T" ]; do sleep 0.5; done
+    # seconds, decimals allowed (e.g. 16.5)
+    TMS=$(perl -e "printf '%d', $T * 1000")
+    while [ $(( $(perl -MTime::HiRes=time -e 'printf "%d", time * 1000') - START_MS )) -lt "$TMS" ]; do
+        sleep 0.1
+    done
     WIN=$("$ROOT/build/dc/flycast_window")
     if [ -n "$WIN" ]; then
         screencapture -x -o -l "$WIN" "$OUT/shot_${T}s.png" && echo "shot ${T}s"

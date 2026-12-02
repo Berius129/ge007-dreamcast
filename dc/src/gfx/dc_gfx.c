@@ -63,6 +63,11 @@
 #define MW_SEGMENT 0x06
 #define GEO_ZBUFFER 0x00000001
 #define GEO_SHADE 0x00000004
+#define GEO_CULL_FRONT 0x00001000
+#define GEO_CULL_BACK 0x00002000
+#ifndef DC_CULL_SIGN
+#define DC_CULL_SIGN -1 /* which screen winding is the front (checked against the Rare logo: its lettering reads right) */
+#endif
 /* Render mode (other mode, low word) */
 #define RM_Z_CMP 0x0010
 #define RM_Z_UPD 0x0020
@@ -107,7 +112,8 @@ typedef struct {
 static Tile sTiles[8];
 static const void *sTmemSrc[512]; /* what each TMEM address was loaded from */
 static u16 sTmemStride[512];     /* LOADTILE: texels between the source's rows (0: the tile's line) */
-static const u16 *sTlut;         /* palette entry 0 (TMEM 256) */
+static const u16 *sTlut;         /* palette entry 0 (TMEM 256), set by the last load */
+static const u16 *sTlutSrc[256]; /* where each palette entry (TMEM 256 + i) was loaded from */
 static const void *sTimg;
 static u8 sTimgFmt, sTimgSiz;
 static u16 sTimgWidth;
@@ -135,7 +141,10 @@ static DcLight sLights[8];
 static int sNumLights = 1;
 static float sLookX[3] = { 1, 0, 0 }, sLookY[3] = { 0, 1, 0 };
 static int sCombUsesTex = 1, sCombSrc = SRC_SHADE;
-static u32 sTris, sTrisDropped;
+static u32 sCombW0, sCombW1; /* the last G_SETCOMBINE */
+static int sCombShade = 1, sCombPrim, sCombEnv;
+static u32 sCombKey = 0xFFFFFFFF; /* what the evaluation was made for */
+static u32 sTris, sTrisDropped, sTrisCulled;
 static int sInited;
 static u32 sOtherL, sOtherH;
 
@@ -155,6 +164,7 @@ typedef struct {
     u32 fmt;
     u16 w, h;
     u8 flip, clamp, depthcmp, zwrite;
+    u8 bsrc, bdst; /* translucent list: PVR blend factors */
 } HdrKey;
 static HdrKey sLastKey[L_COUNT];
 static int sLastKeyValid[L_COUNT];
@@ -182,6 +192,10 @@ static void emit_header(int list, const HdrKey *k) {
         pvr_poly_cxt_col(&cxt, sListIds[list]);
     }
     cxt.gen.culling = PVR_CULLING_NONE;
+    if (list == L_TR) {
+        cxt.blend.src = k->bsrc;
+        cxt.blend.dst = k->bdst;
+    }
     cxt.depth.comparison = k->depthcmp;
     cxt.depth.write = k->zwrite ? PVR_DEPTHWRITE_ENABLE : PVR_DEPTHWRITE_DISABLE;
     pvr_poly_compile(&hdr, &cxt);
@@ -191,31 +205,205 @@ static void emit_header(int list, const HdrKey *k) {
 }
 
 /* The list the RDP's render mode puts the next polygons in */
+/* How the RDP's blender combines a polygon with what is drawn (P*A + M*B), read from the
+   other mode L of the cycle that blends last; picks the PowerVR list, its blend factors and
+   an alpha scale:
+     - M is the memory and B = 1-A, with FORCE_BL (or the translucent Z mode): alpha blending;
+     - B = A_MEM: an average of the two (alpha 0.5);
+     - B = 1: additive;
+     - no memory term (IN*0 + IN*1, B = 0), or no FORCE_BL (blending only at edges): opaque;
+     - coverage from alpha or alpha compare: cut-outs. */
+static int sBlendSrc = PVR_BLEND_SRCALPHA, sBlendDst = PVR_BLEND_INVSRCALPHA;
+static float sAlphaScale = 1.0f;
+
+#ifndef DC_FORCE_OP
+#define DC_FORCE_OP 0 /* debug: everything in the opaque list */
+#endif
 static int pick_list(void) {
-    if ((sOtherL & RM_ZMODE_XLU) && !(sOtherL & 0x0400)) {
-        return L_TR; /* ZMODE_XLU */
+    const int two = ((sOtherH >> 20) & 3) == 1;
+    const u32 p = two ? (sOtherL >> 28) & 3 : (sOtherL >> 30) & 3;
+    const u32 m = two ? (sOtherL >> 20) & 3 : (sOtherL >> 22) & 3;
+    const u32 b = two ? (sOtherL >> 16) & 3 : (sOtherL >> 18) & 3;
+    const int xlu_z = (sOtherL & RM_ZMODE_XLU) && !(sOtherL & 0x0400);
+
+    sBlendSrc = PVR_BLEND_SRCALPHA;
+    sBlendDst = PVR_BLEND_INVSRCALPHA;
+    sAlphaScale = 1.0f;
+    if (DC_FORCE_OP) {
+        return L_OP;
     }
     if ((sOtherL & RM_CVG_X_ALPHA) || (sOtherL & 3) == 1) {
         return L_PT; /* coverage from alpha, or alpha compare: cut-outs */
     }
-    if ((sOtherL & RM_FORCE_BL) && !(sOtherL & RM_Z_UPD)) {
-        return L_TR; /* blended, not writing depth */
+    /* Without FORCE_BL (or the translucent Z mode) the RDP blends only at the edges, where
+       coverage is partial (anti-aliasing: IN*A_IN + MEM*A_MEM with alpha from coverage); the
+       inside of the polygon is opaque */
+    if (m == 1 && p != 1 && ((sOtherL & RM_FORCE_BL) || xlu_z)) { /* the memory colour is blended in */
+        if (b == 1) {
+            sAlphaScale = 0.5f; /* IN*A + MEM*A_MEM: an average */
+            return L_TR;
+        }
+        if (b == 2) {
+            sBlendDst = PVR_BLEND_ONE; /* IN*A + MEM: additive */
+            return L_TR;
+        }
+        if (b == 0) {
+            return L_TR; /* IN*A + MEM*(1-A): alpha blending */
+        }
+    }
+    if (xlu_z) {
+        return L_TR;
     }
     return L_OP;
 }
 
-/* The colour the combiner's source gives (ARGB) */
-static u32 source_argb(u32 shade) {
-    switch (sCombSrc) {
-        case SRC_SHADE:
-            return (sGeoMode & GEO_SHADE) || (sGeoMode & GEO_LIGHTING) ? shade : 0xFFFFFFFF;
-        case SRC_PRIM:
-            return (sPrim << 24) | (sPrim >> 8);
-        case SRC_ENV:
-            return (sEnv << 24) | (sEnv >> 8);
-        default:
-            return 0xFFFFFFFF;
+/* What the combiner uses, from its RGB inputs (a - b) * c + d: cycle 1, and in two-cycle
+   mode cycle 2 too (GoldenEye's models: cycle 1 blends two texture levels, cycle 2
+   multiplies by the shade colour) */
+static void combiner_eval(void) {
+    const int two = ((sOtherH >> 20) & 3) == 1;
+    const u32 key = sCombW0 ^ (sCombW1 * 3) ^ (u32) two;
+    const u32 in[8] = {
+        (sCombW0 >> 20) & 15, (sCombW1 >> 28) & 15, (sCombW0 >> 15) & 31, (sCombW1 >> 15) & 7, /* cycle 1 */
+        (sCombW0 >> 5) & 15, (sCombW1 >> 24) & 15, sCombW0 & 31, (sCombW1 >> 6) & 7,            /* cycle 2 */
+    };
+    int k, n = two ? 8 : 4;
+
+    if (key == sCombKey) {
+        return;
     }
+    sCombKey = key;
+    sCombUsesTex = 0;
+    sCombShade = sCombPrim = sCombEnv = 0;
+    for (k = 0; k < n; k++) {
+        const int pos = k & 3; /* 0 a, 1 b, 2 c, 3 d */
+
+        if (in[k] == 1 || in[k] == 2 || (pos == 2 && (in[k] == 8 || in[k] == 9))) {
+            sCombUsesTex = 1;
+        }
+        sCombShade |= in[k] == 4 || (pos == 2 && in[k] == 11);
+        sCombPrim |= in[k] == 3 || (pos == 2 && in[k] == 10);
+        sCombEnv |= in[k] == 5 || (pos == 2 && in[k] == 12);
+    }
+    sCombSrc = sCombShade ? SRC_SHADE : sCombPrim ? SRC_PRIM : sCombEnv ? SRC_ENV : SRC_WHITE;
+}
+
+/* The combiner's colour for a vertex, evaluated: each cycle is (a - b) * c + d per channel
+   (RGB and alpha have their own inputs), two cycles in two-cycle mode, the second taking the
+   first's result as COMBINED. Texels count as 1 (white): the PowerVR multiplies by the
+   texture afterwards, which is exact for the usual texel-times-something formulas.
+   GoldenEye fades with the environment colour (black, the opacity in its alpha): only the
+   real formula keeps that from blackening what it fades. */
+static void unpack(u32 rgba, float c[4]) {
+    c[0] = (rgba >> 24) / 255.0f, c[1] = ((rgba >> 16) & 0xFF) / 255.0f;
+    c[2] = ((rgba >> 8) & 0xFF) / 255.0f, c[3] = (rgba & 0xFF) / 255.0f;
+}
+
+/* An RGB input (code per position: 0 a, 1 b, 2 c, 3 d) as a value for channel ch */
+static float rgb_input(int pos, u32 code, int ch, const float *comb, const float *shade, const float *prim,
+                       const float *env) {
+    switch (code) {
+        case 0: return comb[ch];
+        case 1: case 2: return 1.0f; /* TEXEL0, TEXEL1 */
+        case 3: return prim[ch];
+        case 4: return shade[ch];
+        case 5: return env[ch];
+        case 6: return pos == 2 ? 1.0f : 1.0f; /* ONE (a, d); KEY_SCALE (c) */
+        default: break;
+    }
+    if (pos == 2) {
+        switch (code) {
+            case 7: return comb[3];
+            case 8: case 9: return 1.0f;
+            case 10: return prim[3];
+            case 11: return shade[3];
+            case 12: return env[3];
+            case 13: case 14: return 0.5f; /* LOD fractions */
+            default: return 0.0f;
+        }
+    }
+    return 0.0f;
+}
+
+static float alpha_input(int pos, u32 code, const float *comb, const float *shade, const float *prim,
+                         const float *env) {
+    switch (code) {
+        case 0: return pos == 2 ? 0.5f : comb[3]; /* c: LOD_FRACTION */
+        case 1: case 2: return 1.0f;
+        case 3: return prim[3];
+        case 4: return shade[3];
+        case 5: return env[3];
+        case 6: return pos == 2 ? 0.5f : 1.0f; /* c: PRIM_LOD_FRAC; else ONE */
+        default: return 0.0f;
+    }
+}
+
+static u32 source_argb(u32 shade_argb) {
+    const int two = ((sOtherH >> 20) & 3) == 1;
+    const u32 w0 = sCombW0, w1 = sCombW1;
+    const u32 rgb[2][4] = {
+        { (w0 >> 20) & 15, (w1 >> 28) & 15, (w0 >> 15) & 31, (w1 >> 15) & 7 },
+        { (w0 >> 5) & 15, (w1 >> 24) & 15, w0 & 31, (w1 >> 6) & 7 },
+    };
+    const u32 alpha[2][4] = {
+        { (w0 >> 12) & 7, (w1 >> 12) & 7, (w0 >> 9) & 7, (w1 >> 9) & 7 },
+        { (w1 >> 21) & 7, (w1 >> 3) & 7, (w1 >> 18) & 7, w1 & 7 },
+    };
+    float shade[4], prim[4], env[4], comb[4] = { 0, 0, 0, 0 }, out[4];
+    int cyc, ch;
+
+    combiner_eval();
+    /* shade as RGBA from ARGB; without shading the RDP's shade is white */
+    if (!(sGeoMode & GEO_SHADE) && !(sGeoMode & GEO_LIGHTING)) {
+        shade_argb = 0xFFFFFFFF;
+    }
+    unpack((shade_argb << 8) | (shade_argb >> 24), shade);
+    unpack(sPrim, prim);
+    unpack(sEnv, env);
+    for (cyc = 0; cyc < (two ? 2 : 1); cyc++) {
+        for (ch = 0; ch < 3; ch++) {
+            const float a = rgb_input(0, rgb[cyc][0], ch, comb, shade, prim, env);
+            const float b = rgb_input(1, rgb[cyc][1], ch, comb, shade, prim, env);
+            const float c = rgb_input(2, rgb[cyc][2], ch, comb, shade, prim, env);
+            const float d = rgb_input(3, rgb[cyc][3], ch, comb, shade, prim, env);
+
+            out[ch] = (a - b) * c + d;
+        }
+        {
+            const float a = alpha_input(0, alpha[cyc][0], comb, shade, prim, env);
+            const float b = alpha_input(1, alpha[cyc][1], comb, shade, prim, env);
+            const float c = alpha_input(2, alpha[cyc][2], comb, shade, prim, env);
+            const float d = alpha_input(3, alpha[cyc][3], comb, shade, prim, env);
+
+            out[3] = (a - b) * c + d;
+        }
+        for (ch = 0; ch < 4; ch++) {
+            comb[ch] = out[ch] < 0.0f ? 0.0f : out[ch] > 1.0f ? 1.0f : out[ch];
+        }
+    }
+    {
+        /* debug: each distinct combiner state, once (the first 24) */
+        static u32 seen[24][3];
+        static int nseen;
+        int i;
+
+        for (i = 0; i < nseen; i++) {
+            if (seen[i][0] == w0 && seen[i][1] == w1 && seen[i][2] == (u32) two) {
+                break;
+            }
+        }
+        if (i == nseen && nseen < 24) {
+            seen[nseen][0] = w0, seen[nseen][1] = w1, seen[nseen][2] = (u32) two;
+            nseen++;
+            dc_log("comb %08x %08x two %d prim %08x env %08x shade %08x geo %08x othL %08x list %d -> %.2f %.2f %.2f "
+                   "%.2f\n",
+                   (unsigned int) w0, (unsigned int) w1, two, (unsigned int) sPrim, (unsigned int) sEnv,
+                   (unsigned int) shade_argb, (unsigned int) sGeoMode, (unsigned int) sOtherL, pick_list(), comb[0],
+                   comb[1], comb[2], comb[3]);
+        }
+    }
+    return ((u32) (comb[3] * 255.0f + 0.5f) << 24) | ((u32) (comb[0] * 255.0f + 0.5f) << 16) |
+           ((u32) (comb[1] * 255.0f + 0.5f) << 8) | (u32) (comb[2] * 255.0f + 0.5f);
 }
 
 /* A list address as a pointer, or NULL if it does not point into RAM. Besides pointers and
@@ -373,7 +561,11 @@ static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
 
             if ((tile->fmt == 2 || (tlut_mode >= 2 && tile->siz <= 1)) && sTlut != NULL) {
                 key.fmt = 2;
-                key.tlut = sTlut + (tile->siz == 0 ? tile->palette * 16 : 0);
+                /* The palette's entries where they were loaded from (CI4: its 16) */
+                key.tlut = sTlutSrc[tile->siz == 0 ? (tile->palette * 16) & 255 : 0];
+                if (key.tlut == NULL) {
+                    key.tlut = sTlut + (tile->siz == 0 ? tile->palette * 16 : 0);
+                }
                 key.pad = tlut_mode == 3; /* IA16 entries */
             }
         }
@@ -406,11 +598,28 @@ static void triangle(int a, int b, int c) {
             return;
         }
     }
+    if (sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) {
+        /* Face culling as the RSP does it, on the screen-space winding */
+        float sx[3], sy[3], area;
+
+        for (k = 0; k < 3; k++) {
+            sx[k] = v[k]->x / v[k]->w * sVpScale[0];
+            sy[k] = -v[k]->y / v[k]->w * sVpScale[1];
+        }
+        area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+        if (DC_CULL_SIGN * area > 0.0f ? (sGeoMode & GEO_CULL_FRONT) : (sGeoMode & GEO_CULL_BACK)) {
+            sTrisCulled++;
+            return;
+        }
+    }
     sTris++;
     list = pick_list();
     memset(&hk, 0, sizeof(hk));
     hk.depthcmp = (sGeoMode & GEO_ZBUFFER) && (sOtherL & RM_Z_CMP) ? PVR_DEPTHCMP_GREATER : PVR_DEPTHCMP_ALWAYS;
     hk.zwrite = list != L_TR && (sOtherL & RM_Z_UPD);
+    hk.bsrc = (u8) sBlendSrc;
+    hk.bdst = (u8) sBlendDst;
+    combiner_eval();
     if (sTexOn && sCombUsesTex && tile_texture(&sTiles[sTexTile & 7], &tex, &hk)) {
         tile = &sTiles[sTexTile & 7];
     }
@@ -435,6 +644,8 @@ static void triangle(int a, int b, int c) {
         pv.argb = source_argb(v[k]->argb);
         if (list == L_OP) {
             pv.argb |= 0xFF000000;
+        } else if (sAlphaScale != 1.0f) {
+            pv.argb = (pv.argb & 0x00FFFFFF) | ((u32) ((pv.argb >> 24) * sAlphaScale) << 24);
         }
         pv.oargb = 0;
         emit(list, &pv);
@@ -460,6 +671,8 @@ static void quad(float x0, float y0, float x1, float y1, const Tile *tile, float
     memset(&hk, 0, sizeof(hk));
     hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
     hk.zwrite = 0;
+    hk.bsrc = (u8) sBlendSrc;
+    hk.bdst = (u8) sBlendDst;
     if (tile != NULL && !tile_texture(tile, &tex, &hk)) {
         tile = NULL;
     }
@@ -511,6 +724,8 @@ static void strip_flush(void) {
     key.stride = (u16) (sStrip.row_bytes * 8 / (sStrip.tile.siz == 3 ? 32u : (4u << sStrip.tile.siz)));
     memset(&hk, 0, sizeof(hk));
     hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
+    hk.bsrc = (u8) sBlendSrc;
+    hk.bdst = (u8) sBlendDst;
     if (dc_tex_get(&key, &tex)) {
         hk.vram = tex.vram;
         hk.fmt = tex.fmt;
@@ -763,11 +978,22 @@ static void walk(const u32 *dl) {
                 break;
             }
             case RDP_LOADTLUT: {
-                /* Entries go to TMEM 256 + index, one per 64-bit word */
+                /* Entries go to TMEM 256 + index, one per 64-bit word. Like a tile load, they
+                   are read from the image at (uls, ult): GoldenEye keeps a texture's palette
+                   in the same image, after its texels and their smaller levels */
                 const u32 tmem = sTiles[(w1 >> 24) & 7].tmem & 511;
 
                 if (tmem >= 256 && sTimg != NULL) {
-                    sTlut = (const u16 *) sTimg - (tmem - 256);
+                    const u32 uls = ((w0 >> 12) & 0xFFF) >> 2, ult = (w0 & 0xFFF) >> 2;
+                    const u32 lrs = ((w1 >> 12) & 0xFFF) >> 2;
+                    const u16 *src = (const u16 *) sTimg + ult * sTimgWidth + uls;
+                    const u32 count = lrs >= uls ? lrs - uls + 1 : 0;
+                    u32 i;
+
+                    sTlut = src - (tmem - 256);
+                    for (i = 0; i < count && tmem - 256 + i < 256; i++) {
+                        sTlutSrc[tmem - 256 + i] = src + i;
+                    }
                 }
                 break;
             }
@@ -807,24 +1033,11 @@ static void walk(const u32 *dl) {
             case RDP_SETENVCOLOR:
                 sEnv = w1;
                 break;
-            case RDP_SETCOMBINE: {
-                /* Cycle 1 RGB: a (w0 20-23), c (w0 15-19), b (w1 28-31), d (w1 15-17) */
-                const u32 a = (w0 >> 20) & 15, c = (w0 >> 15) & 31, b = (w1 >> 28) & 15, d = (w1 >> 15) & 7;
-                const u32 in[4] = { a, b, c, d };
-                int k, shade = 0, prim = 0, env = 0;
-
-                sCombUsesTex = 0;
-                for (k = 0; k < 4; k++) {
-                    if (in[k] == 1 || in[k] == 2 || (k == 2 && (in[k] == 8 || in[k] == 9))) {
-                        sCombUsesTex = 1; /* TEXEL0/1 (or their alpha as c) */
-                    }
-                    shade |= in[k] == 4 || (k == 2 && in[k] == 11);
-                    prim |= in[k] == 3 || (k == 2 && in[k] == 10);
-                    env |= in[k] == 5 || (k == 2 && in[k] == 12);
-                }
-                sCombSrc = shade ? SRC_SHADE : prim ? SRC_PRIM : env ? SRC_ENV : SRC_WHITE;
+            case RDP_SETCOMBINE:
+                sCombW0 = w0;
+                sCombW1 = w1;
+                sCombKey = 0xFFFFFFFF;
                 break;
-            }
             case RDP_SETPRIMCOLOR:
                 sPrim = w1;
                 break;
@@ -897,9 +1110,11 @@ void dc_gfx_run_task(OSTask *task) {
     sGeoMode = 0;
     sVpScale[0] = 160.0f, sVpScale[1] = 120.0f, sVpScale[2] = 511.0f;
     sVpTrans[0] = 160.0f, sVpTrans[1] = 120.0f, sVpTrans[2] = 511.0f;
-    sTris = sTrisDropped = 0;
+    sTris = sTrisDropped = sTrisCulled = 0;
     sTexOn = 0;
     sTexMisses = 0;
+    memset(sTlutSrc, 0, sizeof(sTlutSrc));
+    sCombKey = 0xFFFFFFFF;
     for (l = 0; l < L_COUNT; l++) {
         sBlockCount[l] = 0;
         sLastKeyValid[l] = 0;
@@ -922,9 +1137,9 @@ void dc_gfx_run_task(OSTask *task) {
     pvr_scene_finish();
 
     frame++;
-    if (frame == 30 || frame % 300 == 0) {
-        dc_log("gfx frame %u: %u triangles (%d/%d/%d blocks op/pt/tr), %u dropped, %u without their texture\n",
+    if (frame == 30 || frame % 120 == 0) {
+        dc_log("gfx frame %u: %u triangles (%d/%d/%d blocks op/pt/tr), %u dropped, %u culled, %u without their texture\n",
                (unsigned int) frame, (unsigned int) sTris, sBlockCount[L_OP], sBlockCount[L_PT], sBlockCount[L_TR],
-               (unsigned int) sTrisDropped, (unsigned int) sTexMisses);
+               (unsigned int) sTrisDropped, (unsigned int) sTrisCulled, (unsigned int) sTexMisses);
     }
 }

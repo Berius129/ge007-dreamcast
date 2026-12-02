@@ -22,6 +22,7 @@ u32 dc_rom_size(void);
 
 /* An OS_EVENT_* happened: its registered message goes to its queue (osSetEventMesg) */
 void dc_post_event(OSEvent e);
+void dc_retry_events(void); /* events a full queue refused, sent again */
 
 /* Debug output (dcload console / serial) */
 void dc_log(const char *fmt, ...);
