@@ -23,8 +23,23 @@ if ! grep -q " bad=0" "$OUT/compile.log"; then
     exit 1
 fi
 
+# 2b. The animation table: its symbols as segment offsets, its data from ROM. The compiled
+#     object must hold the ROM block's bytes (word-swapped), or the offsets would be wrong
+"$ROOT/toolchain/dc/sh-elf/bin/sh-elf-nm" "$OBJ/assets_animationtable_data.o" > "$OUT/anim_nm.txt"
+"$ROOT/toolchain/dc/sh-elf/bin/sh-elf-objcopy" -O binary -j .data "$OBJ/assets_animationtable_data.o" "$OUT/anim_data.bin"
+python3 - "$OUT/anim_data.bin" "$ROOT/ge007/baserom.u.z64" <<'PY'
+import struct, sys
+c = open(sys.argv[1], "rb").read()
+rom = open(sys.argv[2], "rb").read()[2681216:2681216 + 59360]
+if len(c) != len(rom) or any(struct.unpack("<I", c[i:i + 4]) != struct.unpack(">I", rom[i:i + 4])
+                             for i in range(0, len(c), 4)):
+    sys.exit("animation table: compiled data differs from the ROM block")
+PY
+python3 "$ROOT/dc/tools/gen_animsyms.py" "$OUT/anim_nm.txt" "$OUT/animsyms.ld" "$OUT/anim_offsets.c"
+mv "$OBJ/assets_animationtable_data.o" "$OUT/animationtable_data.o.ref"
+
 # 3. The port: libultra on KOS, the RNG, the entry point
-for f in "$ROOT"/dc/src/*.c "$ROOT"/dc/src/ultra/*.c; do
+for f in "$ROOT"/dc/src/*.c "$ROOT"/dc/src/ultra/*.c "$OUT/anim_offsets.c"; do
     "$ROOT/dc/shim_cc.sh" "$f" "$OBJ/dc_$(basename "${f%.c}").o"
 done
 
@@ -34,6 +49,6 @@ set +u
 source "$ROOT/toolchain/environ.sh"
 set -u
 cd "$OBJ"
-kos-cc -o "$OUT/ge007.elf" ./*.o "$OUT/romsyms.ld" "$ROOT/dc/ld/dc_syms.ld" -lm
+kos-cc -o "$OUT/ge007.elf" ./*.o "$OUT/romsyms.ld" "$OUT/animsyms.ld" "$ROOT/dc/ld/dc_syms.ld" -lm
 sh-elf-size "$OUT/ge007.elf"
 echo "OK: $OUT/ge007.elf"

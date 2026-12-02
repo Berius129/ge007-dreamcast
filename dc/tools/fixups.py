@@ -389,6 +389,31 @@ def rle(text, path):
     return "/* dc: big-endian header */\n" + text
 
 
+@fix("src/game/initanitable.c")
+def initanitable(text, path):
+    # The animation table comes from ROM big-endian: its headers made native right after the
+    # copy, before expand_ani_table_entries relocates their offsets (dc/src/dc_endian.c)
+    return sub_once(text,
+                    "romCopy(ptr_animation_table, &_animation_dataSegmentRomStart, animsDataSegmentSize);",
+                    "romCopy(ptr_animation_table, &_animation_dataSegmentRomStart, animsDataSegmentSize); "
+                    "{ extern void dc_swap_anim_table(void *); dc_swap_anim_table(ptr_animation_table); }",
+                    path)
+
+
+@fix("src/game/model.c")
+def model_anim_descriptors(text, path):
+    # Animation bit descriptors stay big-endian (6-byte records, see dc_endian.c): their two
+    # u16 are read in that order; bitCount is a byte and reads as it is
+    if "dc_be16" in text:
+        return text
+    n = text.count("desc->bitOffset") + text.count("desc->valueOffset")
+    if n == 0:
+        raise SystemExit("fixups: src/game/model.c: descriptor reads not found")
+    text = text.replace("desc->bitOffset", "dc_be16(&desc->bitOffset)")
+    text = text.replace("desc->valueOffset", "dc_be16(&desc->valueOffset)")
+    return "extern unsigned short dc_be16(const void *);\n" + text
+
+
 def main():
     root = sys.argv[1]
     for path, fn in FIXES:

@@ -12,13 +12,14 @@ the target CPU (here the SH-4), and its N64 display lists are translated for the
 
 ## Status
 
-Phase 1 done: the whole game compiles for the SH-4 and links with KallistiOS into an ELF
-(`dc/build.sh`), with libultra replaced by a shim on KOS and the cartridge read from the
-user's ROM. Next: running it (phase 2). See [dc/PORTING.md](dc/PORTING.md).
+Phase 2: the game runs on the Dreamcast (Flycast): it boots from a GD-ROM image with the
+user's ROM, runs its threads, loads data from the ROM, and plays its title sequence and gun
+barrel intro, sending a graphics task every frame (60 a second). Nothing is drawn yet: that
+is phase 3. See [dc/PORTING.md](dc/PORTING.md).
 
 - [x] Phase 0 – environment (decomp submodule, asset extraction, SH-4 toolchain + KallistiOS)
 - [x] Phase 1 – the decomp's C code compiling for the SH-4 (libultra shim, stubs)
-- [ ] Phase 2 – game logic running on the Dreamcast (boot, a level loaded, debug text)
+- [x] Phase 2 – game logic running on the Dreamcast (boot, a level loaded, debug text)
 - [ ] Phase 3 – F3DEX display lists on the PowerVR2 (textures, fog, translucency)
 - [ ] Phase 4 – Dam playable (controls, camera, weapons, HUD)
 - [ ] Phase 5 – audio (AICA), menus, the other levels, saves to the VMU, performance
@@ -56,6 +57,7 @@ source toolchain/environ.sh
 # 3. IDO's preprocessor (from the decomp's IRIX binaries), then the build
 dc/build_ido.sh
 dc/build.sh                                       # -> build/dc/ge007.elf
+dc/make_disc.sh                                   # -> build/dc/disc/disc.gdi (Flycast)
 ```
 
 Testing: [Flycast](https://github.com/flyinghead/flycast) in an emulator; on hardware, a

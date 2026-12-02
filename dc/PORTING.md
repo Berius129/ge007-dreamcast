@@ -247,14 +247,36 @@ RLE readers take the header in the data's byte order.
 - the semaphores involved;
 - the extent of a `0xFFFFFFFF` fill.
 
+### The gun barrel intro: animations
+
+`initializeGunBarrelIntro` looped for good in `while (startframe < 0) startframe +=
+animation->unk04;`: `animation` was `ptr_animation_table + &ANIM_DATA_bond_eye_walk`. On the
+N64 the animation data is a segment linked at 0, so its symbols are offsets; ours were the
+addresses of the C arrays.
+
+- **Symbols as offsets:** `dc/tools/gen_animsyms.py` makes every `ANIM_DATA_*` an absolute
+  symbol equal to its segment offset, read from the compiled object. `dc/build.sh` first checks
+  that the object's `.data` is the ROM block word for word (it is: 59,360 bytes, 0 words
+  differ). The compiled copy is not linked; the data comes from ROM as on the N64.
+- **Headers:** right after the copy, `dc_swap_anim_table` makes each header native, before
+  the game relocates its offsets.
+- **Descriptors:** the 6-byte u16/u8/u16 records stay big-endian, and `model.c` reads their
+  two `u16` with `dc_be16`.
+- **Bitstream:** read byte by byte, as on the N64.
+
+The general rule for N64 data, as this showed:
+- it arrives as in the N64's memory and is made native once per type, or read big-endian
+  where its layout does not fit 32-bit words;
+- where the decomp places a segment at 0, its symbols stay offsets.
+
 ### Status
 
-- **Stable:** the game runs 60 s and more with no crash, panic or assert.
-- **Graphics:** about 900 graphics tasks at 60 a second for the first ~15 s (the title
-  sequence). Nothing is drawn yet: the display list interpreter is phase 3.
-- **Where it stops:** after that the main thread loops in `initializeGunBarrelIntro` (the gun
-  barrel intro) and sends no more frames; audio goes on. Next: find what it waits for there
-  (most likely N64 data read in the wrong byte order again).
+- **Stable:** the game runs its title sequence and the gun barrel intro without stopping,
+  60 s and more, with no crash, panic or assert.
+- **Graphics:** a graphics task every frame, 60 a second.
+- **Not drawn yet:** the display list interpreter is phase 3.
+- **Next:** draw (phase 3); go through the warnings hidden with `-w`; check the data each scene
+  loads (models: obseg files, rooms, setups) as it is reached.
 
 Points to check:
 - `gunfire.c:800` writes `((f32 *) stackpad2)[-8]` (a stack-layout trick);

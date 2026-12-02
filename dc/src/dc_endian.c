@@ -35,3 +35,41 @@ void dc_swap_seq_bank(void *p, int entries) {
         f->seqArray[i].len = dc_bswap16(f->seqArray[i].len);
     }
 }
+
+/* The animation table (copied from ROM, big-endian): each header made native before the
+   game relocates its offsets (initanitable.c). A header (struct ModelAnimation) starts with
+   s32 address, u16 frames, u8, u8, u32 descriptors, u16, u16, u32 bitstream; the bytes stay
+   where they are. The descriptors (6-byte u16/u8/u16 records) are read big-endian where the
+   game reads them (model.c), the bitstream byte by byte as on the N64. */
+extern const unsigned int dc_anim_offsets[];
+extern const int dc_anim_count;
+
+static void sw32(u8 *p) {
+    *(u32 *) p = dc_bswap32(*(u32 *) p);
+}
+
+static void sw16(u8 *p) {
+    *(u16 *) p = dc_bswap16(*(u16 *) p);
+}
+
+void dc_swap_anim_table(void *table) {
+    int i;
+
+    for (i = 0; i < dc_anim_count; i++) {
+        u8 *h = (u8 *) table + dc_anim_offsets[i];
+
+        sw32(h + 0x00);
+        sw16(h + 0x04);
+        sw32(h + 0x08);
+        sw16(h + 0x0C);
+        sw16(h + 0x0E);
+        sw32(h + 0x10);
+    }
+}
+
+/* A big-endian u16 at p (N64 data left as is) */
+u16 dc_be16(const void *p) {
+    const u8 *b = p;
+
+    return (u16) ((b[0] << 8) | b[1]);
+}
