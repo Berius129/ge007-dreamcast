@@ -586,9 +586,29 @@ static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
     return 0;
 }
 
-/* The near plane in clip space: what is closer is clipped away (the RSP clips at w > 0 too,
-   against its near plane) */
-#define NEAR_W 0.01f
+/* The planes a triangle is clipped against, as the RSP clips: the near plane (z >= -w) and a
+   guard band of twice the screen around it (|x|, |y| <= 2w: the screen's edges are x, y = +-w).
+   What lies beyond the guard band would only be off screen, but unclipped, a vertex close to the
+   eye projects to enormous screen coordinates, which the PVR does not take (the polygon is lost
+   or drawn wrongly). Each function: the vertex's distance to the plane, >= 0 inside. */
+#define GUARD 2.0f
+#define CLIP_PLANES 5
+#define CLIP_MAX (3 + CLIP_PLANES)
+
+static float plane_dist(const Vert *v, int plane) {
+    switch (plane) {
+        case 0:
+            return v->z + v->w;
+        case 1:
+            return GUARD * v->w - v->x;
+        case 2:
+            return GUARD * v->w + v->x;
+        case 3:
+            return GUARD * v->w - v->y;
+        default:
+            return GUARD * v->w + v->y;
+    }
+}
 
 /* a + (b - a) * f, for a clipped vertex: position, texture coordinates and each colour channel */
 static void vert_lerp(Vert *out, const Vert *a, const Vert *b, float f) {
@@ -610,10 +630,10 @@ static void vert_lerp(Vert *out, const Vert *a, const Vert *b, float f) {
     out->argb = argb;
 }
 
-/* A convex polygon of 3 or 4 vertices, all in front of the eye: culled as the RSP culls its
-   triangle (the winding does not change by clipping), then drawn as one strip */
+/* A convex polygon of 3 to CLIP_MAX vertices, inside the clip planes: culled as the RSP culls
+   its triangle (clipping does not change the winding), then drawn as one strip: p0 p1 pn-1 p2
+   pn-2 ... (zigzag over a convex polygon) */
 static void draw_poly(const Vert *const *v, int n) {
-    static const int sStrip[4] = { 0, 1, 3, 2 }; /* a quad p0 p1 p2 p3 as a strip */
     pvr_vertex_t pv;
     DcTex tex;
     const Tile *tile = NULL;
@@ -656,7 +676,7 @@ static void draw_poly(const Vert *const *v, int n) {
         ih2 = 1.0f / tex.h;
     }
     for (k = 0; k < n; k++) {
-        const Vert *p = v[n == 4 ? sStrip[k] : k];
+        const Vert *p = v[(k & 1) ? (k + 1) / 2 : (k == 0 ? 0 : n - k / 2)];
         const float iw = 1.0f / p->w;
 
         pv.flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
@@ -676,42 +696,59 @@ static void draw_poly(const Vert *const *v, int n) {
     }
 }
 
-/* A triangle of the vertex buffer. One crossing the near plane is clipped there
-   (Sutherland-Hodgman on that one plane: 3 or 4 vertices left, or none) */
+/* A triangle of the vertex buffer, clipped against the clip planes (Sutherland-Hodgman, one
+   plane after another): up to CLIP_MAX vertices left, or none */
 static void triangle(int a, int b, int c) {
     const Vert *v[3] = { &sVerts[a & 15], &sVerts[b & 15], &sVerts[c & 15] };
-    Vert clipped[4];
-    const Vert *out[4];
-    int k, n = 0, behind = 0;
+    Vert store[2][CLIP_MAX];
+    const Vert *in[CLIP_MAX], *out[CLIP_MAX];
+    float d[CLIP_MAX];
+    int k, n = 3, plane, clipped = 0, buf = 0;
 
     for (k = 0; k < 3; k++) {
-        behind += v[k]->w < NEAR_W;
+        in[k] = v[k];
     }
-    if (behind == 0) {
-        draw_poly(v, 3);
-        return;
-    }
-    if (behind == 3) {
-        sTrisDropped++; /* wholly behind the eye */
-        return;
-    }
-    for (k = 0; k < 3; k++) {
-        const Vert *cur = v[k], *next = v[(k + 1) % 3];
-        const int cin = cur->w >= NEAR_W, nin = next->w >= NEAR_W;
+    for (plane = 0; plane < CLIP_PLANES; plane++) {
+        Vert *dst = store[buf]; /* the other buffer than the one in[] points into */
+        int outside = 0, m = 0;
 
-        if (cin) {
-            clipped[n] = *cur;
-            out[n] = &clipped[n];
-            n++;
+        for (k = 0; k < n; k++) {
+            d[k] = plane_dist(in[k], plane);
+            outside += d[k] < 0.0f;
         }
-        if (cin != nin) {
-            vert_lerp(&clipped[n], cur, next, (NEAR_W - cur->w) / (next->w - cur->w));
-            out[n] = &clipped[n];
-            n++;
+        if (outside == 0) {
+            continue;
         }
+        if (outside == n) {
+            sTrisDropped++; /* wholly outside: behind the near plane, or far off screen */
+            return;
+        }
+        for (k = 0; k < n; k++) {
+            const int nk = (k + 1) % n;
+            const int cin = d[k] >= 0.0f, nin = d[nk] >= 0.0f;
+
+            if (cin) {
+                dst[m] = *in[k];
+                out[m] = &dst[m];
+                m++;
+            }
+            if (cin != nin) {
+                vert_lerp(&dst[m], in[k], in[nk], d[k] / (d[k] - d[nk]));
+                out[m] = &dst[m];
+                m++;
+            }
+        }
+        for (k = 0; k < m; k++) {
+            in[k] = out[k];
+        }
+        n = m;
+        clipped = 1;
+        buf ^= 1;
     }
-    sTrisClipped++;
-    draw_poly(out, n);
+    if (clipped) {
+        sTrisClipped++;
+    }
+    draw_poly(in, n);
 }
 
 /* A fill colour (two RGBA5551 pixels) as ARGB8888 */
@@ -1161,6 +1198,15 @@ void dc_gfx_run_task(OSTask *task) {
         params.opb_sizes[PVR_LIST_PT_POLY] = PVR_BINSIZE_16;
         params.vertex_buf_size = 1024 * 1024;
         pvr_init(&params);
+        {
+            /* The background plane's depth: KallistiOS puts it at 1/w = 0.0001, and anything
+               farther fails the depth test against it. The N64's w runs far larger than a
+               Dreamcast game's (1/w down to 1e-8 for its models): at 0, every 1/w in front of
+               the eye is in front of the background (as on hardware, and on current Flycast) */
+            extern void pvr_set_zclip(float zc);
+
+            pvr_set_zclip(0.0f);
+        }
         for (l = 0; l < L_COUNT; l++) {
             sBlocks[l] = memalign(32, sListCaps[l] * sizeof(Blk));
         }

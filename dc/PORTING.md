@@ -454,9 +454,13 @@ Intro sequence and stability:
   the one 4-word record it is given; on the N64 the caller's padding after the record took
   the rest, here the saved return address was zeroed and the return went to address 0 (the
   boot ROM: Flycast restarts, no exception). A fixup clears one record.
-- **Near-plane clipping:** a triangle crossing w = 0.01 is clipped there (Sutherland-Hodgman
-  on that one plane: position, texture coordinates and colour interpolated), leaving 3 or 4
-  vertices sent as one strip; only triangles wholly behind the eye are dropped.
+- **Clipping as the RSP clips:** against the near plane (z >= -w) and a guard band of twice the
+  screen (|x|, |y| <= 2w), plane after plane (Sutherland-Hodgman: position, texture coordinates
+  and colour interpolated), the polygon left (up to 8 vertices) sent as one zigzag strip. A
+  first version clipped at w = 0.01 only: vertices just in front of the eye projected to
+  enormous screen coordinates (whole-screen triangles over the logos and the cast).
+- **Background plane depth:** KallistiOS puts it at 1/w = 0.0001; the N64's w runs far larger
+  than a Dreamcast game's (1/w down to 1e-8), so it is set to 0 (`pvr_set_zclip`).
 - **Stage setup files (`dc/src/dc_setup.c`):** converted section by section as the game walks
   them (waypoints and groups, intro commands, object records, patrol paths, AI lists, pads,
   bound pads, pad names). Each structure's layout comes from GCC itself:
@@ -473,7 +477,8 @@ Intro sequence and stability:
   by `UB_FIXES` in `dc/tools/fixups.py` (arrays too small for what is written, writes and reads
   past arrays, uninitialised reads, a missing return), each tagged with its decision id. Also:
   `tileStack[41]`, `chrpropsRenderPass`'s room list of 8, the demo header advanced by its N64
-  size (232: u64 alignment 8), libultra's own `sinf`/`cosf` (`dc/src/dc_math.c`).
+  size (232: u64 alignment 8). (libultra's own `sinf`/`cosf`, tried for demo sync, broke the
+  intro's logos and characters as compiled by GCC: newlib's are used.)
 - **`DC_DEMO=n`** (`DC_CFLAGS="-DDC_DEMO=n" dc/build.sh`): the attract mode always plays demo n
   of `ramrom_table` (the random number is still drawn).
 - **Flycast on macOS 27:** v2.7 fails at start when given a disc on its command line (flycast
