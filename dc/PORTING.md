@@ -457,6 +457,17 @@ Intro sequence and stability:
 - **Near-plane clipping:** a triangle crossing w = 0.01 is clipped there (Sutherland-Hodgman
   on that one plane: position, texture coordinates and colour interpolated), leaving 3 or 4
   vertices sent as one strip; only triangles wholly behind the eye are dropped.
+- **Stage setup files (`dc/src/dc_setup.c`):** converted section by section as the game walks
+  them (waypoints and groups, intro commands, object records, patrol paths, AI lists, pads,
+  bound pads, pad names). Each structure's layout comes from GCC itself:
+  `dc/tools/gen_layouts.py` compiles a probe with -g and reads every scalar's offset and size
+  from its DWARF; `dc/tools/gen_setup_layouts.py` builds `build/dc/setup_layouts.c` (object
+  records by type as the game's sizepropdef sizes them, intro commands by type). Checked
+  offline against all 34 setup files in the ROM. A demo's header (ramromreplay.c) is
+  converted the same way (its recorded input is bytes): its stage was read byte-swapped.
+- **`init_path_table_links`:** the waypoint group loop walked through
+  `validationGroupCursors[-3]`, outside a local array (an IDO stack layout trick); GCC made
+  it a trap (abort). The cursor is `validationGroup` itself.
 - **`dc_log` is serialised:** KallistiOS's serial writer turns the port off for good when it
   waits too long for room in the FIFO, which two threads writing at once can cause (logs
   that stopped mid-run while the game went on).

@@ -339,6 +339,47 @@ def bg_room_swap(text, path):
     return text
 
 
+@fix("src/game/prop.c")
+def setup_swap(text, path):
+    # The stage setup file is big-endian: made native once loaded (dc/src/dc_setup.c)
+    line = ("        g_ptrStageSetupFile = _fileNameLoadToBank(strResource, FILELOADMETHOD_DEFAULT, 256,"
+            " MEMPOOL_STAGE);\n")
+    return sub_once(text, line,
+                    line + "        { extern void dc_swap_setup(void *, s32); extern s32 dc_ob_loaded_size(char *); "
+                    "dc_swap_setup(g_ptrStageSetupFile, dc_ob_loaded_size(strResource)); } /* dc */\n", path)
+
+
+@fix("src/game/cleanup_objects.c")
+def setup_type_byte_cleanup(text, path):
+    # An object record's type is its byte 3 (the header word is not one scalar: a u16 and two
+    # bytes, converted as such); the game also read it as the word's low byte
+    return text.replace("(u8)obj[0]", "((u8 *) &obj[0])[3]")
+
+
+@fix("src/game/loadobjectmodel.c")
+def setup_type_byte_reuse(text, path):
+    return text.replace("(u8)cmd[0]", "((u8 *) &cmd[0])[3]")
+
+
+@fix("src/game/propobj.c")
+def key_id(text, path):
+    # KeyRecord's keyID is the top byte of its key flags word (converted as a word)
+    return text.replace("if (ID == key->keyID)", "if (ID == (s8) (key->keyflags >> 24)) /* dc */")
+
+
+@fix("src/game/ramromreplay.c")
+def demo_header_swap(text, path):
+    # A demo's header is big-endian: made native once copied from ROM (dc/src/dc_setup.c)
+    if "dc_swap_demo_header" in text:
+        return text
+    new, n = re.subn(r"(\n(\s*)ptr_active_demofile = romCopyAligned\(&ramrom_data_target, [^;]*;\n)",
+                     lambda m: m.group(1) + m.group(2) + "{ extern void dc_swap_demo_header(void *); "
+                     "dc_swap_demo_header(ptr_active_demofile); } /* dc */\n", text)
+    if n != 2:
+        raise SystemExit(f"fixups: {path}: expected two demo header copies, found {n}")
+    return new
+
+
 @fix("src/game/stan.c")
 def stan_point_count(text, path):
     # A tile's point count is the top nibble of its tail half on the N64 (MIPS bit fields
@@ -356,12 +397,21 @@ def stan_point_count(text, path):
 
 @fix("src/game/initpathtablelinks.c")
 def initpathtablelinks(text, path):
-    # "validationGroupCursors[-3] = groups;" writes outside a one-element local array, a
-    # trick that matches IDO's stack layout (it lands in another local's slot). GCC turns the
-    # out-of-bounds write into a trap (abort: a silent reboot on KOS). validationGroup was
-    # just set to groups: the write is dropped. TO CHECK against the N64 code.
-    return sub_once(text, "validationGroupCursors[-3] = groups;",
+    # The waypoint group loop walks the groups through "validationGroupCursors[-3]", outside
+    # a one-element local array: a trick that matches IDO's stack layout (it lands in another
+    # local's slot, the cursor). GCC turns the out-of-bounds accesses into a trap (abort, as
+    # soon as a level with waypoint groups loads). The cursor is validationGroup itself,
+    # which starts at groups: it walks them.
+    text = sub_once(text, "validationGroupCursors[-3] = groups;",
                     "/* dc: validationGroupCursors[-3] = groups; (IDO stack layout trick) */", path)
+    return sub_once(text,
+                    "                    validationGroupCursors[-3]++;\n"
+                    "                    validationGroup = validationGroupCursors[-3];\n"
+                    "                }\n"
+                    "                while (validationGroupCursors[-3]->neighbours != NULL);\n",
+                    "                    validationGroup++; /* dc: was validationGroupCursors[-3] */\n"
+                    "                }\n"
+                    "                while (validationGroup->neighbours != NULL);\n", path)
 
 
 # g_Textures (struct image_entry, bitfields: hitSound:4 hitTexture:4 dataoffset:24, then
