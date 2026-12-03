@@ -262,11 +262,37 @@ def image(text, path):
     return gfx_byte_reads(text, path, [r"\bbytes\[(\d)\]"])
 
 
+def gfx_command_reads(text, path):
+    """The bullet hit tests' other reads of display list commands: the command byte through
+    `*((s8 *) gdl)` and `*((u8 *) tcmd)` (N64 byte 0, here byte 3) and G_TRI4's vertex
+    numbers through `((u16 *) gdl)[k]` (N64 halfword k, here k ^ 1). Missed, no triangle was
+    ever found: bullets went through objects, and the background's triangles were missed."""
+    mark = "/* dc: N64 command and halfword order */"
+    if mark in text:
+        return text
+    n = text.count("*((s8 *) gdl)") + text.count("(*((u8 *) tcmd))")
+    text = text.replace("*((s8 *) gdl)", "((s8 *) gdl)[3]")
+    text = text.replace("(*((u8 *) tcmd))", "(((u8 *) tcmd)[3])")
+    text, k = re.subn(r"\(\(u16 \*\) gdl\)\[(\d)\]", lambda m: "((u16 *) gdl)[%d]" % (int(m.group(1)) ^ 1), text)
+    if n + k == 0:
+        raise SystemExit(f"fixups: {path}: no display list command reads found")
+    return mark + "\n" + text
+
+
 @fix("src/game/bg.c")
 def bg_bytes(text, path):
     text = text.replace("(*((u8 *) gdl))", "(((u8 *) gdl)[0])")
+    text = gfx_command_reads(text, path)
     return gfx_byte_reads(text, path, [r"\(\(u8 \*\) gdl\)\[(\d)\]",
                                        r"\(\(u8 \*\)\(\(Gfx\*\)point\)\)\[(\d)\]"])
+
+
+@fix("src/game/propobj.c")
+def propobj_bytes(text, path):
+    # bgTestHitOnObj: a bullet against an object's triangles, as bg.c's against a room's
+    text = text.replace("(*((u8 *) gdl))", "(((u8 *) gdl)[0])")
+    text = gfx_command_reads(text, path)
+    return gfx_byte_reads(text, path, [r"\(\(u8 \*\) gdl\)\[(\d)\]"])
 
 
 @fix("src/game/lightfixture.c")

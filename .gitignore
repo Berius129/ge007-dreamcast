@@ -20,3 +20,4 @@ toolchain/flycast-master/
 build/
 extract.log
 .DS_Store
+toolchain/ares-nightly/

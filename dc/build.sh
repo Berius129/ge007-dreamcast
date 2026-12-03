@@ -11,14 +11,19 @@ mkdir -p "$OBJ" "$OUT"
 # 1. The ROM offsets of the files and segments the game copies with romCopy
 python3 "$ROOT/dc/tools/gen_romsyms.py" "$ROOT/ge007" "$OUT/romsyms.ld"
 
-# 2. The game: src, src/game, src/inflate, the assets in C, libultra's printf core and its
-#    sinf/cosf (the game's own: newlib's differ in the last bits, enough for the AI to act a
-#    frame apart from a recorded demo)
+# 2. The game: src, src/game, src/inflate, the assets in C, libultra's printf core, its
+#    double precision sinf/cosf (fsin/fcos: the game's own sinf/cosf are in dc/src/dc_math.c)
+#    and its matrix helpers (gu: the same float operations as on the N64; the AI and demo
+#    playback depend on their last bits)
 (cd "$ROOT/ge007" && "$ROOT/dc/trial_compile.sh" src/*.c src/game/*.c src/inflate/*.c \
     assets/oddtextures.c assets/animationtable_data.c assets/animationtable_entries.c \
     assets/font_dl.c assets/font_chardataj.c assets/font_chardatae.c assets/rarewarelogo.c \
     assets/font/*.c src/libultrare/libc/xprintf.c src/libultra/libc/xlitob.c \
-    src/libultra/libc/xldtob.c src/libultra/gu/sinf.c src/libultra/gu/cosf.c) > "$OUT/compile.log"
+    src/libultra/libc/xldtob.c src/libultra/gu/sinf.c src/libultra/gu/cosf.c \
+    src/libultra/gu/align.c src/libultra/gu/rotate.c src/libultra/gu/scale.c \
+    src/libultra/gu/translate.c src/libultra/gu/perspective.c src/libultra/gu/ortho.c \
+    src/libultra/gu/lookat.c src/libultra/gu/lookatref.c src/libultra/gu/normalize.c \
+    src/libultra/gu/mtxutil.c) > "$OUT/compile.log"
 grep -E "^ok=" "$OUT/compile.log"
 if ! grep -q " bad=0" "$OUT/compile.log"; then
     echo "Game files failed to compile: see $OUT/compile.log and $OBJ/*.err" >&2

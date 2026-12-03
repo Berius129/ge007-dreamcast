@@ -77,7 +77,13 @@ from `__BYTE_ORDER__`: little-endian.
 - `random.s`, `chrObjRandom.s` → `dc/src/dc_random.c`: the same 64-bit generator in C,
   checked against a literal transcription of the MIPS shifts over 1,000,000 steps (demos and
   AI depend on the exact sequence).
-- `math_sincos.s` is libultra's `sinf`/`cosf`: the C library's.
+- `math_sincos.s` → `dc/src/dc_math.c`: the game's own `sinf`/`cosf`, single precision
+  (polynomial, reduction by n·π with `round.w.s`, `cosf(x)` = `sinf(x + π/2)`), transcribed
+  operation by operation with no fused multiply-add. They are strong symbols, so on the N64
+  they replace libultra's weak `sinf`/`cosf` for every caller (libultra's `gu` functions
+  included); libultra's double precision versions remain only as `fsin`/`fcos`. With
+  libultra's in their place, a guard's path around an obstacle came out one ulp off
+  (`sub_GAME_7F03130C`), his patrol drifted, and the Dam demo's seed check failed at block 217.
 
 ### libultra on KallistiOS (dc/src/ultra)
 
@@ -87,7 +93,7 @@ from `__BYTE_ORDER__`: little-endian.
 | `pi.c` | the cartridge: the user's ROM on the disc (`/cd/GE007.Z64`, or `/pc/` through dcload), read at the offsets the game asks for; `osPiStartDma` is done at once and posts its message |
 | `vi.c` | the retrace message from the Dreamcast's vblank (interrupt → semaphore → thread, sending blocks); frame buffers only recorded |
 | `cont.c` | pads through maple (provisional mapping in the file); EEPROM 4 Kbit in RAM (VMU later); no Controller Pak |
-| `gu.c` | the matrix helpers from the standard formulas; `Mtx` written as native words (16.16, integer halves then fractions). `guAlignF` **to check** |
+| (gu) | not the port's own: libultra's `src/libultra/gu` sources (`align.c`, `rotate.c`, `scale.c`, `translate.c`, `perspective.c`, `ortho.c`, `lookat.c`, `lookatref.c`, `normalize.c`, `mtxutil.c`) compiled as they are, so every matrix gets the N64's float operations, in the N64's order, through the game's `sinf`/`cosf`. `mtxutil.c` writes `Mtx` as native words (16.16, integer halves then fractions), as the port's own `gu.c` did. That `gu.c` is gone: its `guAlignF` took the length of x and z before normalising the direction, so a thrown grenade's matrix came out huge |
 | `audio.c` | the audio library silent (no voices, no events), with a real heap and link lists; AI with no output |
 | `misc.c` | caches and TLB do nothing; RSP/RDP tasks "done" at once (SP/DP events); FPU control register; crash handler internals |
 
@@ -136,7 +142,7 @@ Phase 2 (running):
 
 Known points to check:
 - `CCTVRecord.lookpad`;
-- `guAlignF`;
+- `guAlignF` (done: libultra's own, see the table above);
 - the alignment of 8-byte types (sh-elf aligns `double`/`long long` to 4, MIPS to 8) in
   structures read from data;
 - warnings hidden with `-w`, to go through.
@@ -176,7 +182,7 @@ code GCC treats as undefined:
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| main thread stuck in `texLoadFromDisplayList` for 20 s, then "SH4 exception when blocked" | the global image table (`oddtextures.c`) is segment 2 on the N64: the game adds its copy's address to segment offsets; our symbols are absolute addresses, so it walked random memory. It also read commands byte by byte in N64 order | the table used in place (`globalbank_rdram_offset = 0`); display list byte reads at `k ^ 3` (`image.c`, `bg.c`, `lightfixture.c`) |
+| main thread stuck in `texLoadFromDisplayList` for 20 s, then "SH4 exception when blocked" | the global image table (`oddtextures.c`) is segment 2 on the N64: the game adds its copy's address to segment offsets; our symbols are absolute addresses, so it walked random memory. It also read commands byte by byte in N64 order | the table used in place (`globalbank_rdram_offset = 0`); display list byte reads at `k ^ 3` (`image.c`, `bg.c`, `lightfixture.c`, `propobj.c`; halfwords at `k ^ 1`) |
 | silent reboots (a jump to 0 runs the BIOS) | `texLoad` read `g_Textures` entries as raw memory in N64 layout (`word & 0xFFFFFF`), but the table is compiled in C with GCC's little-endian bitfield layout: wrong ROM offsets, a `romCopy` past a stack buffer, a smashed return address | those reads go through the fields (`.dataoffset`, `.hitTexture`) in `image.c`, `chrprop.c`, `propobj.c` |
 | (latent) | `&ptr_texture_alloc_start` used as a whole `struct texpool`: on the N64 the next variables were its fields | real storage (`dc_texpool_storage`, aliased in `dc_syms.ld`) |
 | (latent) | `validationGroupCursors[-3] = groups;` (`initpathtablelinks.c`), an IDO stack-layout trick: GCC turns the out-of-bounds write into `abort()` | dropped; `abort()` now prints its caller and stops instead of rebooting |
@@ -263,7 +269,11 @@ addresses of the C arrays.
   that the object's `.data` is the ROM block word for word (it is: 59,360 bytes, 0 words
   differ). The compiled copy is not linked; the data comes from ROM as on the N64.
 - **Headers:** right after the copy, `dc_swap_anim_table` makes each header native, before
-  the game relocates its offsets.
+  the game relocates its offsets. `ANIM_DATA_empty` (offset 0) is not a header: it is the
+  idle animation's descriptors and bitstream. Swapped as one, the word at +8 turned the idle's
+  root height (`valueOffset` 0x043B) into 0x5090, so Bond's `standheight` was 2114.4 instead
+  of 160.3. That height was computed once per stage, which started the camera about 1954
+  units too high, changed the portal clipping and broke the demos' sync.
 - **Descriptors:** the 6-byte u16/u8/u16 records stay big-endian, and `model.c` reads their
   two `u16` with `dc_be16`.
 - **Bitstream:** read byte by byte, as on the N64.
@@ -483,20 +493,47 @@ Intro sequence and stability:
   `tileStack[64]` (the walk checks its limit of 41 only after a whole tile's neighbours, so it
   reaches 40 + pointCount: 41 was still short, and the dam returned into the arena from a
   smashed return address), `chrpropsRenderPass`'s room list of 8, the demo header advanced by its N64
-  size (232: u64 alignment 8). (libultra's own `sinf`/`cosf` are used, as on the N64: their double constants, `du` in
-  `guint.h`, are two words most significant first, and the SH-4 keeps a double's least
+  size (232: u64 alignment 8). (libultra's double precision `sinf`/`cosf`, now only `fsin`/`fcos`: their double constants,
+  `du` in `guint.h`, are two words most significant first, and the SH-4 keeps a double's least
   significant word first; with them unswapped every coefficient and pi were garbage and the
-  intro's logos and cast broke.)
+  intro's logos and cast broke. The game itself uses its own single precision `sinf`/`cosf`:
+  see "The game's assembly".)
 - **Floating point as IDO's:** `-ffp-contract=off` on the game: GCC fused `a*b+c` into the
   SH-4's `fmac` (one rounding where the R4300 rounds twice).
-- **Demo desync (open):** the dam's demo checks the random seed every frame; it matches up to
-  frame 101 (gt 273) and then the port draws one number more: chr 3 starts walking (AI
-  `chrGoToPad`) and, the same frame, `chrlvTickGoPos` plans its route again because its
-  `lastmoveok60` dates from frame 1. That is refreshed only while the chr is on screen
-  (`posIsOnScreen`: its room reached by the portal walk, and it inside that room's box); on the
-  port room 111 stops being reached at gt 195, so on the N64 it must have stayed visible
-  longer. Neither the trig functions nor `fmac` change it (the seeds are identical); next: an
-  N64 reference of the portal walk around gt 190-273.
+- **Demo desync (fixed):** a demo replays recorded pad input and checks the random seed's low
+  byte at every block (`ramrom_replay_handler`); a mismatch fades to the title. The Dam's demo
+  now plays to its end, cycle after cycle. Four causes, found one after the other against an
+  N64 reference (below):
+  - `ANIM_DATA_empty` converted as an animation header (`standheight` 2114.4 instead of
+    160.3): fixed in `gen_animsyms.py`, see "Headers";
+  - libultra's double precision `__cosf` in place of the game's single precision `cosf`: a
+    guard's path one ulp off, his patrol drifting (block 217): `dc_math.c`;
+  - the port's own `guAlignF` (a thrown grenade's matrix huge): libultra's `gu` sources;
+  - bullets never hit an object's triangles, nor a room's: `bgTestHitOnObj` (`propobj.c`)
+    and its room twin in `bg.c` read the command through `*((s8 *) gdl)` and the texture's
+    `G_SETTIMG` through `*((u8 *) tcmd)` (N64 byte 0, here byte 3), and `G_TRI4`'s vertex
+    numbers through `((u16 *) gdl)[k]` (N64 halfword k, here k ^ 1): `gfx_command_reads` in
+    `fixups.py`. At block 354 Bond's shot hit an object (type 0x3F) on the N64 (`objHit`,
+    which ends the shot); on the port it went through to the wall behind, whose impact drew
+    228 more random numbers.
+- **The N64 reference: ares (nightly) and its GDB server.** `toolchain/ares-nightly/` (not in
+  git), started with `--setting Developer/DebugServerEnabled=true` (port 9123, IPv4),
+  `Boot/AwaitGDBClient=true` and `Input/Defocus=Block`, and given the focus back to the app
+  that had it at once: a key that reaches ares opens its menus or unloads the game. Driven
+  from Python by a minimal remote serial protocol client:
+  - let it boot freely 15 s before the first breakpoint (the game's code pages are mapped
+    by the TLB on the way);
+  - stop at `select_ramrom_to_play` (0x7F0C0970) and write a seed into `g_randomSeed`
+    (0x80024460) that picks the demo wanted;
+  - number blocks by `address_demo_loaded` (0x8008C5F4: the ROM address of the next
+    block), walked from the ROM, rather than by counting breakpoint stops: until near the
+    block of interest, halt every 0.7 s and read it, with no breakpoint set. Hundreds of
+    stops left the game hung (a still frame at 60 VPS);
+  - a breakpoint on `randomGetNext` (0x7000A450) logs each call's return address and seed.
+    It misses calls, but the seeds alone line the N64's calls up with the port's
+    (`dc_random.c` can log the same), and the first one whose caller differs is the place.
+  - N64 function addresses: the decomp's `Address:` comments; the game segment's code is
+    uncompressed in the ROM at 0x34B30 + (address − 0x7F000000).
 - **`DC_DEMO=n`** (`DC_CFLAGS="-DDC_DEMO=n" dc/build.sh`): the attract mode always plays demo n
   of `ramrom_table` (the random number is still drawn).
 - **Flycast on macOS 27:** v2.7 fails at start when given a disc on its command line (flycast
