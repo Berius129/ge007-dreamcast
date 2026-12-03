@@ -483,8 +483,20 @@ Intro sequence and stability:
   `tileStack[64]` (the walk checks its limit of 41 only after a whole tile's neighbours, so it
   reaches 40 + pointCount: 41 was still short, and the dam returned into the arena from a
   smashed return address), `chrpropsRenderPass`'s room list of 8, the demo header advanced by its N64
-  size (232: u64 alignment 8). (libultra's own `sinf`/`cosf`, tried for demo sync, broke the
-  intro's logos and characters as compiled by GCC: newlib's are used.)
+  size (232: u64 alignment 8). (libultra's own `sinf`/`cosf` are used, as on the N64: their double constants, `du` in
+  `guint.h`, are two words most significant first, and the SH-4 keeps a double's least
+  significant word first; with them unswapped every coefficient and pi were garbage and the
+  intro's logos and cast broke.)
+- **Floating point as IDO's:** `-ffp-contract=off` on the game: GCC fused `a*b+c` into the
+  SH-4's `fmac` (one rounding where the R4300 rounds twice).
+- **Demo desync (open):** the dam's demo checks the random seed every frame; it matches up to
+  frame 101 (gt 273) and then the port draws one number more: chr 3 starts walking (AI
+  `chrGoToPad`) and, the same frame, `chrlvTickGoPos` plans its route again because its
+  `lastmoveok60` dates from frame 1. That is refreshed only while the chr is on screen
+  (`posIsOnScreen`: its room reached by the portal walk, and it inside that room's box); on the
+  port room 111 stops being reached at gt 195, so on the N64 it must have stayed visible
+  longer. Neither the trig functions nor `fmac` change it (the seeds are identical); next: an
+  N64 reference of the portal walk around gt 190-273.
 - **`DC_DEMO=n`** (`DC_CFLAGS="-DDC_DEMO=n" dc/build.sh`): the attract mode always plays demo n
   of `ramrom_table` (the random number is still drawn).
 - **Flycast on macOS 27:** v2.7 fails at start when given a disc on its command line (flycast

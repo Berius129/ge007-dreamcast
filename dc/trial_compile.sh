@@ -28,6 +28,10 @@ PPFLAGS="-E -Xcpluscomm -woff 609,649,709,712,807,838,763"
 FLAGS="-ml -m4-single -O1 -std=gnu89 -funsigned-char -fpermissive -fms-extensions -fno-strict-aliasing -w"
 FLAGS="$FLAGS -fwrapv -fno-aggressive-loop-optimizations -fno-isolate-erroneous-paths-dereference"
 FLAGS="$FLAGS -fno-delete-null-pointer-checks"
+# Floating point as IDO compiled it for the R4300: each multiply and add rounded on its own
+# (GCC would fuse a*b+c into the SH-4's fmac, a last bit apart: visibility and collisions
+# then differ from a recorded demo's)
+FLAGS="$FLAGS -ffp-contract=off"
 # The decomp declares some tables as a first piece plus placeholder variables that only add
 # up when laid out in declaration order, as IDO did (g_ModelHitEntries was one): keep it
 FLAGS="$FLAGS -fno-toplevel-reorder -fno-common"

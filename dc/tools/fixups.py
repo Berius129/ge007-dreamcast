@@ -169,6 +169,33 @@ def xldtob(text, path):
     return text
 
 
+@fix("src/libultra/gu/guint.h")
+def guint(text, path):
+    # du: a double as its two words, most significant first on the N64; the SH-4 keeps a
+    # double's least significant word first (sinf.c and cosf.c's initialisers are swapped to
+    # match, below)
+    return sub_once(text, "\t\tunsigned int hi;\n\t\tunsigned int lo;\n",
+                    "\t\tunsigned int lo; /* dc: low word first */\n\t\tunsigned int hi;\n", path)
+
+
+def du_words(text, path):
+    # every du constant {hi, lo} written {lo, hi}: with the words in the N64's order its
+    # coefficients and pi were garbage on the SH-4 (the intro's logos broke, and newlib's sinf
+    # and cosf were used instead: they differ in the last bits, enough for a recorded demo's AI
+    # to act a frame apart)
+    marker = "/* dc: du constants low word first */\n"
+    if marker in text:
+        return text
+    text, n = re.subn(r"\{(0x[0-9a-fA-F]{8}),(\s*)(0x[0-9a-fA-F]{8})\}", r"{\3,\2\1}", text)
+    if n == 0:
+        raise SystemExit(f"fixups: {path}: no du constants")
+    return sub_once(text, '#include "guint.h"\n', '#include "guint.h"\n' + marker, path)
+
+
+fix("src/libultra/gu/sinf.c")(du_words)
+fix("src/libultra/gu/cosf.c")(du_words)
+
+
 @fix("src/libultrare/libc/xprintf.c")
 def xprintf(text, path):
     # LDSIGN: the sign is in the double's most significant half, the last one little-endian
