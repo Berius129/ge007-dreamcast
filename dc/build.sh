@@ -11,12 +11,14 @@ mkdir -p "$OBJ" "$OUT"
 # 1. The ROM offsets of the files and segments the game copies with romCopy
 python3 "$ROOT/dc/tools/gen_romsyms.py" "$ROOT/ge007" "$OUT/romsyms.ld"
 
-# 2. The game: src, src/game, src/inflate, the assets in C, libultra's printf core
+# 2. The game: src, src/game, src/inflate, the assets in C, libultra's printf core and its
+#    sinf/cosf (the game's own: newlib's differ in the last bits, enough for the AI to act a
+#    tick apart from a recorded demo)
 (cd "$ROOT/ge007" && "$ROOT/dc/trial_compile.sh" src/*.c src/game/*.c src/inflate/*.c \
     assets/oddtextures.c assets/animationtable_data.c assets/animationtable_entries.c \
     assets/font_dl.c assets/font_chardataj.c assets/font_chardatae.c assets/rarewarelogo.c \
     assets/font/*.c src/libultrare/libc/xprintf.c src/libultra/libc/xlitob.c \
-    src/libultra/libc/xldtob.c) > "$OUT/compile.log"
+    src/libultra/libc/xldtob.c src/libultra/gu/sinf.c src/libultra/gu/cosf.c) > "$OUT/compile.log"
 grep -E "^ok=" "$OUT/compile.log"
 if ! grep -q " bad=0" "$OUT/compile.log"; then
     echo "Game files failed to compile: see $OUT/compile.log and $OBJ/*.err" >&2

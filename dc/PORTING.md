@@ -468,6 +468,17 @@ Intro sequence and stability:
 - **`init_path_table_links`:** the waypoint group loop walked through
   `validationGroupCursors[-3]`, outside a local array (an IDO stack layout trick); GCC made
   it a trap (abort). The cursor is `validationGroup` itself.
+- **Undefined behaviour from the PC port's findings:** github.com/jkdansereau/goldeneye-pc-port
+  (MIT) hit the same classes on GCC; its fixes that are not about 64-bit pointers are applied
+  by `UB_FIXES` in `dc/tools/fixups.py` (arrays too small for what is written, writes and reads
+  past arrays, uninitialised reads, a missing return), each tagged with its decision id. Also:
+  `tileStack[41]`, `chrpropsRenderPass`'s room list of 8, the demo header advanced by its N64
+  size (232: u64 alignment 8), libultra's own `sinf`/`cosf` (`dc/src/dc_math.c`).
+- **`DC_DEMO=n`** (`DC_CFLAGS="-DDC_DEMO=n" dc/build.sh`): the attract mode always plays demo n
+  of `ramrom_table` (the random number is still drawn).
+- **Flycast on macOS 27:** v2.7 fails at start when given a disc on its command line (flycast
+  issue 2611); `run_and_shoot.sh` uses a master build in `toolchain/flycast-master` when present
+  (or `$FLYCAST`).
 - **`dc_log` is serialised:** KallistiOS's serial writer turns the port off for good when it
   waits too long for room in the FIFO, which two threads writing at once can cause (logs
   that stopped mid-run while the game went on).

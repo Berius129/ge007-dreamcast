@@ -246,3 +246,20 @@ void dc_hang(const char *file, int line) {
         thd_sleep(1000);
     }
 }
+
+/* Debug: the demo the attract mode plays (ramromreplay.c's select_ramrom_to_play, by a fixup):
+   with DC_DEMO=n (DC_CFLAGS=-DDC_DEMO=n dc/build.sh) always entry n of ramrom_table, else
+   the game's random pick. The random number is drawn either way: the sequence stays the same. */
+#ifndef DC_DEMO
+#define DC_DEMO -1
+#endif
+extern u32 randomGetNext(void);
+
+s32 dc_demo_pick(s32 count) {
+    const u32 r = randomGetNext();
+
+    if (DC_DEMO >= 0 && DC_DEMO < count) {
+        return DC_DEMO;
+    }
+    return (s32) (r % (u32) count);
+}

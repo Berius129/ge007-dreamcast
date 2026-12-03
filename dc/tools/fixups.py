@@ -380,6 +380,104 @@ def demo_header_swap(text, path):
     return new
 
 
+@fix("src/game/ramromreplay.c")
+def demo_pick(text, path):
+    # The attract mode's demo, chosen by the port (dc_main.c: a fixed one with DC_DEMO)
+    return sub_once(text, "replay_recorded_ramrom_at_address(ramrom_table[randomGetNext() % i].fdata);",
+                    "{ extern s32 dc_demo_pick(s32); "
+                    "replay_recorded_ramrom_at_address(ramrom_table[dc_demo_pick(i)].fdata); } /* dc */", path)
+
+
+@fix("src/game/ramromreplay.c")
+def demo_header_size(text, path):
+    # The recorded input follows the header as the N64 laid it out: its u64 fields align the
+    # structure to 8 (232 bytes); GCC aligns them to 4 here (228), which read every block 4
+    # bytes early (a seed that never matched: the demo faded out at once)
+    n64 = "((sizeof(struct ramromfilestructure) + 7) & ~7) /* dc: the N64's size (u64 aligned to 8) */"
+    text = text.replace("address_demo_loaded += sizeof(struct ramromfilestructure);",
+                        "address_demo_loaded += " + n64 + ";")
+    return text.replace("address_demo_loaded += sizeof(ramromfilestructure);", "address_demo_loaded += " + n64 + ";")
+
+
+@fix("src/game/chrprop.c")
+def prop_room_ids(text, path):
+    # chrpropsRenderPass's room list had 4 ids where chraiGetPropRoomIds copies up to 7 and
+    # the -1 after them (every other caller has 8): on the N64 its unused neighbours took the
+    # rest; here the saved registers and return address did (a crash drawing a level's props)
+    return sub_once(text, "    s32 sp48[PROPRECORD_STAN_ROOM_LEN];\n", "    s32 sp48[8]; /* dc: was PROPRECORD_STAN_ROOM_LEN */\n",
+                    path)
+
+
+# Undefined behaviour the N64 build got away with (IDO's stack layout, reads past arrays), found
+# by the GoldenEye PC port (github.com/jkdansereau/goldeneye-pc-port, MIT; its decision ids in
+# brackets) and applied here where it is not about 64-bit pointers. Each: (file, regex, replacement,
+# expected matches); a replacement carries "dc:" so it is applied once.
+UB_FIXES = [
+    # [pointbuf] the intro swirl writes 12 floats into a 10-float local
+    ("src/game/bondview2.c", r"    f32 pointbuf\[10\];[ \t]*\n", "    f32 pointbuf[12]; /* dc: 12 written (PC port) */\n", 1),
+    # [D97] a lethal hit's negative damage type indexes g_DamageTypes below 0: clamp as EU/JP do
+    ("src/game/bondview2.c", r"#if defined\(VERSION_EU\) \|\| defined\(VERSION_JP\)(\n\s+if \(g_CurrentPlayer->damagetype < 0\))",
+     r"#if defined(VERSION_EU) || defined(VERSION_JP) || defined(TARGET_DC) /* dc: D97 */\1", 1),
+    # [D177] MoveBond's locus record was a 2-word placeholder: stan writes a whole record into it
+    ("src/game/bondview2.c", r"        struct move_bond_temp_struct curLocus;[ \t]*\n",
+     "        struct StandTileLocusCallbackRecord curLocus; /* dc: D177 */\n", 1),
+    # [D957] an out parameter read uninitialised when the tick left it unset
+    ("src/game/bondview2.c", r"(\n)(    bondviewFrozenCameraTick\(buttons, oldbuttons, &property_pos, &property_pos2, &property_offset, &room_pointer_tile, &stan_walk_start\);)",
+     r"\1    room_pointer_tile = (struct StandTile *) 0; /* dc: D957 */\n\2", 1),
+    # [D157] a scratch float 32 bytes below stackpad2 (an IDO register-allocation trick)
+    ("src/game/gunfire.c", r"    u8 stackpad2\[4\];[ \t]*\n", "    u8 stackpad2[4];\n    f32 dc_kf7_flashscale; /* dc: D157 */\n", 1),
+    ("src/game/gunfire.c", r"\(\(f32 \*\) stackpad2\)\[-8\]", "dc_kf7_flashscale /* dc: D157-use */", 2),
+    # [D50] read before it is set; the value is multiplied by 0 but GCC may fold the read
+    ("src/game/front.c", r"    struct legal_screen_text \*legal_text_ptr;[ \t]*\n",
+     "    struct legal_screen_text *legal_text_ptr = legalpage_text_array; /* dc: D50 */\n", 1),
+    # [D295] "Secret Agent\n" into 4 bytes, "Mission 9.iv\n" into 18
+    ("src/game/front.c", r"        char difficultytext\[4\];[ \t]*\n", "        char difficultytext[32]; /* dc: D295a */\n", 1),
+    ("src/game/front.c", r"        char missiontext\[18\];[ \t]*\n", "        char missiontext[32]; /* dc: D295b */\n", 1),
+    # [D89] a NULL start tile (a pad whose stan name did not resolve): the N64 read near address 0
+    # as ~0; here that is the boot ROM
+    ("src/game/stan.c", r"(    s32 hasLink;\n\n)(    start_x \*= level_scale;\n)",
+     r"\1    if (*tileStack == NULL) /* dc: D89 */\n    {\n        return TRUE;\n    }\n\n\2", 1),
+    # [D129] a bogus text slot indexes the 45 language banks wildly
+    ("src/game/language.c", r"(\n)(\s*u32 \* textbank_ptr = g_LangBanks\[slotID >> 10\];)",
+     r"\1    if ((u32) slotID >= (45u << 10)) { return NULL; } /* dc: D129 */\n\2", 1),
+    # [D545] bgFindRoomsAlongSegment writes up to 0x14 rooms into one s32
+    ("src/game/gun.c", r"    s32 sp54;[ \t]*\n(    s32 sp50;)", r"    s32 sp54[0x14]; /* dc: D545 */\n\1", 1),
+    # [D549] bullet_path_from_screen_center writes a coord3d into one s32
+    ("src/game/gun.c", r"    s32 sp94;[ \t]*\n", "    struct coord3d sp94; /* dc: D549 */\n", 3),
+    # [D6] a non-void function without its return
+    ("src/game/mp_music.c", r"(u16 sub_GAME_7F0C0BF0\(void\)\s*\{\s*)get_mTrack2Vol\(\);", r"\1return get_mTrack2Vol(); /* dc: D6 */", 1),
+    # [D252] a fifth vertex written into a 4-vertex allocation
+    ("src/game/explosion.c", r"    vertices\[4\] = spA0;[ \t]*\n", "    /* dc: D252: vertices[4] = spA0; (4 allocated) */\n", 1),
+    # [rank] "Rank: 1st" into 4 bytes
+    ("src/game/mpmenu.c", r"    char rankbuffer\[4\];[ \t]*\n", "    char rankbuffer[64]; /* dc: PC port */\n", 1),
+    # [D490] the bbox filter writes up to 6 into rem[4]
+    ("src/game/chrprop.c", r"    s32 rem\[4\];[ \t]*\n", "    s32 rem[8]; /* dc: D490 */\n", 1),
+    # [D219] a 4-byte template read as a whole 16-byte Vtx
+    ("src/game/glass2.c", r"    vtx = \*\(\(Vtx \*\) \(&D_80040980\)\);[ \t]*\n",
+     "    memset(&vtx, 0, sizeof(vtx)); /* dc: D219 (was a Vtx read of a u32) */\n", 1),
+]
+
+
+def _ub_fixes(path):
+    def apply(text, _path):
+        for f, pat, rep, n in UB_FIXES:
+            if f != path:
+                continue
+            mark = re.search(r"dc: \S+", rep)
+            if (mark and mark.group(0) in text) or (not mark and "\\" not in rep and rep in text):
+                continue  # applied by an earlier run (the mirror keeps its edits)
+            new, k = re.subn(pat, rep, text)
+            if k != n:
+                raise SystemExit(f"fixups: {path}: {pat!r}: {k} matches, {n} expected")
+            text = new
+        return text
+    return apply
+
+
+for _f in dict.fromkeys(f for f, _, _, _ in UB_FIXES):
+    fix(_f)(_ub_fixes(_f))
+
+
 @fix("src/game/stan.c")
 def stan_point_count(text, path):
     # A tile's point count is the top nibble of its tail half on the N64 (MIPS bit fields
@@ -392,7 +490,10 @@ def stan_point_count(text, path):
         if text.count(old) != 1:
             raise SystemExit(f"fixups: {path}: expected one record-clearing loop")
         text = text.replace(old, "        if (i>3) break; /* dc: one record */\n")
-    return text
+    # sub_GAME_7F0B1DDC's tile stack has 39 slots but the walk stops only at 41 tiles: the last
+    # two went past it (IDO's frame had room there); here they overwrote the callbacks saved
+    # next to it, and a tile was called as code
+    return sub_once(text, "    StandTile *tileStack[39];\n", "    StandTile *tileStack[41]; /* dc: was 39 */\n", path)
 
 
 @fix("src/game/initpathtablelinks.c")

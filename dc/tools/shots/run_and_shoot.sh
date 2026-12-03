@@ -5,12 +5,19 @@ set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 TOTAL=$1; OUT=$2; shift 2
 mkdir -p "$OUT"
+# Flycast: $FLYCAST, else a master build in toolchain/flycast-master (v2.7 launched with a disc on
+# the command line fails at start on macOS 27: flycast issue 2611, fixed by its PR 2492), else v2.7
+if [ -z "${FLYCAST:-}" ]; then
+    FLYCAST="$ROOT/toolchain/flycast/Flycast.app/Contents/MacOS/Flycast"
+    [ -x "$ROOT/toolchain/flycast-master/Flycast.app/Contents/MacOS/Flycast" ] &&
+        FLYCAST="$ROOT/toolchain/flycast-master/Flycast.app/Contents/MacOS/Flycast"
+fi
 # Flycast now and then fails while starting itself ("Verify Failed"): retry until it boots
 for TRY in 1 2 3 4; do
     # under a pseudo-terminal (pty_log.py): Flycast's console then goes out line by line, and
     # nothing is lost in its buffer when the emulated machine stops
     python3 "$ROOT/dc/tools/shots/pty_log.py" "$OUT/flycast.log" \
-        "$ROOT/toolchain/flycast/Flycast.app/Contents/MacOS/Flycast" \
+        "$FLYCAST" \
         -config config:Debug.SerialConsoleEnabled=yes "$ROOT/build/dc/disc/disc.gdi" < /dev/null > /dev/null 2>&1 &
     PID=$!
     WAITED=0
