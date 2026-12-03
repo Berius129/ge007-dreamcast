@@ -33,6 +33,9 @@ FLAGS="$FLAGS -fno-delete-null-pointer-checks"
 FLAGS="$FLAGS -fno-toplevel-reorder -fno-common"
 # DC_TRACE=1: every game function reports its first call (dc/src/dc_trace.c)
 [ "${DC_TRACE:-0}" = 1 ] && FLAGS="$FLAGS -finstrument-functions"
+# DC_SSP=1: every game function checks a guard word after its locals on return; a write past
+# them stops the game naming the function (__stack_chk_fail in dc/src/dc_trace.c)
+[ "${DC_SSP:-0}" = 1 ] && FLAGS="$FLAGS -fstack-protector-all"
 if [ $# -eq 0 ]; then
     set -- src/*.c src/game/*.c src/inflate/*.c assets/oddtextures.c assets/animationtable_data.c \
         assets/animationtable_entries.c assets/font_dl.c assets/font_chardataj.c assets/font_chardatae.c \

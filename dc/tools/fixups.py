@@ -490,10 +490,12 @@ def stan_point_count(text, path):
         if text.count(old) != 1:
             raise SystemExit(f"fixups: {path}: expected one record-clearing loop")
         text = text.replace(old, "        if (i>3) break; /* dc: one record */\n")
-    # sub_GAME_7F0B1DDC's tile stack has 39 slots but the walk stops only at 41 tiles: the last
-    # two went past it (IDO's frame had room there); here they overwrote the callbacks saved
-    # next to it, and a tile was called as code
-    return sub_once(text, "    StandTile *tileStack[39];\n", "    StandTile *tileStack[41]; /* dc: was 39 */\n", path)
+    # sub_GAME_7F0B1DDC's tile stack has 39 slots but the walk checks its limit (41) only after
+    # appending a whole tile's neighbours, so it can reach 40 + pointCount (a 4-bit field): up to
+    # 55. On the N64 IDO's frame had room past it; here they overwrote the callbacks and the
+    # return address saved next to it (a tile called as code, or a return into the arena)
+    text = text.replace("    StandTile *tileStack[41]; /* dc: was 39 */\n", "    StandTile *tileStack[39];\n")
+    return sub_once(text, "    StandTile *tileStack[39];\n", "    StandTile *tileStack[64]; /* dc: was 39 */\n", path)
 
 
 @fix("src/game/initpathtablelinks.c")

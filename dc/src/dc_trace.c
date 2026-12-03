@@ -186,3 +186,16 @@ void dc_trace_dump_all(void) {
         }
     }
 }
+
+/* DC_SSP=1 (dc/trial_compile.sh): the guard word the game's functions keep after their
+   locals, and what runs when one finds it changed on return: the function's address */
+unsigned long __stack_chk_guard = 0x5a3c9e17;
+void __stack_chk_fail(void) __attribute__((no_instrument_function, noreturn));
+void __stack_chk_fail(void) {
+    dbgio_printf("stack smashed: in the function returning through %08x (thread %d)\n",
+                 (unsigned int) __builtin_return_address(0),
+                 thd_get_current() != NULL ? (int) thd_get_current()->tid : -1);
+    for (;;) {
+        thd_sleep(1000);
+    }
+}

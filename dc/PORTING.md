@@ -228,6 +228,10 @@ More debugging aids:
   - `_STACKS`: a write into a stack guard;
   - `_THREADS`: a broken KOS thread structure;
   - `DC_TRACE_WATCH`: a watched variable changed.
+- **`DC_SSP=1 dc/build.sh`:** `-fstack-protector-all` on the game: a function that wrote past
+  its locals stops the game on return with `stack smashed: … %08x` (an address in it, for
+  `sh-elf-addr2line`). Remember `dc/make_disc.sh` after `dc/build.sh`: the disc is not rebuilt
+  by it.
 - **`DC_MQ_DEBUG=1`:** the first send to, and block on, each message queue.
 - **`DC_CFLAGS`:** passes such flags to the port's C.
 
@@ -476,7 +480,9 @@ Intro sequence and stability:
   (MIT) hit the same classes on GCC; its fixes that are not about 64-bit pointers are applied
   by `UB_FIXES` in `dc/tools/fixups.py` (arrays too small for what is written, writes and reads
   past arrays, uninitialised reads, a missing return), each tagged with its decision id. Also:
-  `tileStack[41]`, `chrpropsRenderPass`'s room list of 8, the demo header advanced by its N64
+  `tileStack[64]` (the walk checks its limit of 41 only after a whole tile's neighbours, so it
+  reaches 40 + pointCount: 41 was still short, and the dam returned into the arena from a
+  smashed return address), `chrpropsRenderPass`'s room list of 8, the demo header advanced by its N64
   size (232: u64 alignment 8). (libultra's own `sinf`/`cosf`, tried for demo sync, broke the
   intro's logos and characters as compiled by GCC: newlib's are used.)
 - **`DC_DEMO=n`** (`DC_CFLAGS="-DDC_DEMO=n" dc/build.sh`): the attract mode always plays demo n
@@ -484,6 +490,9 @@ Intro sequence and stability:
 - **Flycast on macOS 27:** v2.7 fails at start when given a disc on its command line (flycast
   issue 2611); `run_and_shoot.sh` uses a master build in `toolchain/flycast-master` when present
   (or `$FLYCAST`).
+- **Pad names:** a setup file's pad name tables are shorter than the pads (the dam: 205 names
+  for 367 pads) and the AI lists follow them: converting one name per pad word-swapped the
+  start of the AI lists (the dam hung in its AI). Names are converted up to a NULL one.
 - **`dc_log` is serialised:** KallistiOS's serial writer turns the port off for good when it
   waits too long for room in the FIFO, which two threads writing at once can cause (logs
   that stopped mid-run while the game went on).
