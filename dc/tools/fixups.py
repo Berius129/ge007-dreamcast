@@ -294,6 +294,18 @@ def recoil_bytes(text, path):
     return mark + "\n" + text
 
 
+@fix("src/game/gunfire.c")
+def gun_renderdata(text, path):
+    # gunRenderFirstPersonGunModels copies its ModelRenderData template from &D_80035CC0, a lone
+    # u32 that on the N64 sits right before gun.c's D_80035CC4[] (the rest of the template:
+    # zbufferenabled 1, flags 3). Here the two land apart, so flags read 0 and subdraw emitted
+    # no display list: the first-person gun was never drawn. Assemble it from both
+    return sub_once(text, "renderdata = *(ModelRenderData *)&D_80035CC0;",
+        "{ extern u32 D_80035CC4[]; u32 dc_k; ((u32 *) &renderdata)[0] = D_80035CC0;"
+        " for (dc_k = 1; dc_k < sizeof(renderdata) / 4; dc_k++) ((u32 *) &renderdata)[dc_k] = D_80035CC4[dc_k - 1]; }"
+        " /* dc: the template's two halves */", path)
+
+
 @fix("src/game/bg.c")
 def bg_bytes(text, path):
     text = text.replace("(*((u8 *) gdl))", "(((u8 *) gdl)[0])")

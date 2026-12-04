@@ -580,6 +580,11 @@ Intro sequence and stability:
 - **Pad names:** a setup file's pad name tables are shorter than the pads (the dam: 205 names
   for 367 pads) and the AI lists follow them: converting one name per pad word-swapped the
   start of the AI lists (the dam hung in its AI). Names are converted up to a NULL one.
+- **The first-person gun:** `gunRenderFirstPersonGunModels` copies its `ModelRenderData`
+  template from `&D_80035CC0`, a lone word that on the N64 sits right before gun.c's
+  `D_80035CC4[]` (the rest of it: z-buffer on, flags 3). The two land apart here, so the
+  flags read 0 and `subdraw` walked the gun's nodes without emitting a display list. A
+  fixup assembles the template from both.
 - **`dc_log` is serialised:** KallistiOS's serial writer turns the port off for good when it
   waits too long for room in the FIFO, which two threads writing at once can cause (logs
   that stopped mid-run while the game went on).
