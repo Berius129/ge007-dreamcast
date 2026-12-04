@@ -162,6 +162,13 @@ static u32 sCombW0, sCombW1; /* the last G_SETCOMBINE */
 static int sCombShade = 1, sCombPrim, sCombEnv;
 static u32 sCombKey = 0xFFFFFFFF; /* what the evaluation was made for */
 static u32 sTris, sTrisDropped, sTrisCulled, sTrisClipped;
+/* Set once a depth-tested triangle is drawn this frame: what is drawn without the depth test
+   after it is an overlay (the first-person gun), drawn over what the RDP had drawn so far. The
+   PowerVR draws its opaque list before the punch-through and translucent ones, so an overlay
+   in the opaque list writes the nearest depth there (OVERLAY_Z) or the railings and glass
+   drawn before it on the N64 come out over it */
+static int sDepthSeen;
+#define OVERLAY_Z Z_2D
 static int sInited;
 static u32 sOtherL, sOtherH;
 
@@ -773,6 +780,11 @@ static void draw_poly(const Vert *const *v, int n) {
                       ? (decal ? PVR_DEPTHCMP_GEQUAL : PVR_DEPTHCMP_GREATER)
                       : PVR_DEPTHCMP_ALWAYS;
     hk.zwrite = list != L_TR && (sOtherL & RM_Z_UPD);
+    if (hk.depthcmp != PVR_DEPTHCMP_ALWAYS) {
+        sDepthSeen = 1;
+    } else if (sDepthSeen && list != L_TR) {
+        hk.zwrite = 1; /* an overlay: see sDepthSeen */
+    }
     hk.bsrc = (u8) sBlendSrc;
     hk.bdst = (u8) sBlendDst;
     combiner_eval();
@@ -807,6 +819,9 @@ static void draw_poly(const Vert *const *v, int n) {
         pv.x = (p->x * iw * sVpScale[0] + sVpTrans[0]) * SCALE;
         pv.y = (-p->y * iw * sVpScale[1] + sVpTrans[1]) * SCALE;
         pv.z = decal ? iw * DECAL_BIAS : iw;
+        if (hk.depthcmp == PVR_DEPTHCMP_ALWAYS && hk.zwrite && sDepthSeen) {
+            pv.z = OVERLAY_Z;
+        }
         pv.u = tile != NULL ? (p->s * fs - os) * iw2 : 0.0f;
         pv.v = tile != NULL ? (p->t * ft - ot) * ih2 : 0.0f;
         pv.argb = base[k];
@@ -1563,6 +1578,7 @@ void dc_gfx_run_task(OSTask *task) {
     sVpScale[0] = 160.0f, sVpScale[1] = 120.0f, sVpScale[2] = 511.0f;
     sVpTrans[0] = 160.0f, sVpTrans[1] = 120.0f, sVpTrans[2] = 511.0f;
     sTris = sTrisDropped = sTrisCulled = sTrisClipped = 0;
+    sDepthSeen = 0;
     sTexOn = 0;
     sTexMisses = 0;
     memset(sTlutSrc, 0, sizeof(sTlutSrc));

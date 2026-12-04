@@ -504,6 +504,12 @@ Intro sequence and stability:
   PowerVR takes one texture, so the cache makes their product (`DcTexKey`'s second texture:
   read through the tiles' shifts and origins, bilinear like the RDP's sampler); drawn with the
   smoke alone they were white clouds, and with the fire read texel by texel, blocks.
+- **Overlays and the PowerVR's list order:** the first-person gun is drawn last and without
+  the depth test, over whatever the RDP had drawn. The PowerVR draws its opaque list before the
+  punch-through and translucent ones, whatever the order they were sent in, so the railings
+  (punch-through) came out over the gun. What is drawn without the depth test after a
+  depth-tested triangle of the frame (an overlay) writes the nearest depth in the opaque list;
+  what comes before the world (the sky, backgrounds) still writes none.
 - **The depth buffer's clear:** the game sets the colour image to the depth buffer as a
   physical address (`0x0C...`) where the depth image is virtual: compared as written, the clear
   (`0xFFFC`) became a white background (the white sky behind the level, white frames between
