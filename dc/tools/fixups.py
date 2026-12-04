@@ -341,6 +341,16 @@ def glass_door_distance(text, path):
 
 @fix("src/game/lightfixture.c")
 def lightfixture_bytes(text, path):
+    # extract_vertex_indices_from_triangle also reads the packed triangle commands by
+    # halfwords: N64 halfword k is at k ^ 1 here (read as written, a shot light took other
+    # vertices, other edge lengths and another number of glass shards: Bunker's second demo,
+    # block 617)
+    mark = "/* dc: N64 halfword order */"
+    if mark not in text:
+        text, n = re.subn(r"\(\(u16\*\)gfx\)\[(\d)\]", lambda m: "((u16*)gfx)[%d]" % (int(m.group(1)) ^ 1), text)
+        if n == 0:
+            raise SystemExit(f"fixups: {path}: no display list halfword reads found")
+        text = mark + "\n" + text
     return gfx_byte_reads(text, path, [r"\(\(u8\*\)gfx\)\[(\d)\]"])
 
 

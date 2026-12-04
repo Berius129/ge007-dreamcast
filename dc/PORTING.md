@@ -543,7 +543,13 @@ Intro sequence and stability:
     Found from the RNG callers (one fewer draw in the explosion's object loop), then the
     objects' damage at block starts (`g_Props` 0x80069C38, 52 bytes each), then which
     code freed the object;
-  - still out of sync: Bunker 2 (618): on the N64 every block's seed matches there.
+  - Bunker 2 (block 618; first difference at block 617, a shot light shedding 134 glass
+    shards against the N64's 106): extract_vertex_indices_from_triangle reads the packed
+    triangle commands by halfwords as well as bytes, and the halfwords were still in
+    native order (N64 halfword k is at k ^ 1), so the light's hit triangle took other
+    vertices and other edge lengths (`lightfixture_bytes` in `fixups.py`);
+  - with these fixes every demo replays as on the N64: 13 to their end, and Dam 2 to its
+    block 68, where the N64 fades out as well.
   - N64 addresses used for the gun: `gunTickHandState` 0x7F064B28,
     `g_CurrentPlayer` at 0x8007A0B0 (hands at +2160, 936 bytes each, as here).
 - **The N64 reference: ares (nightly) and its GDB server.** `toolchain/ares-nightly/` (not in
