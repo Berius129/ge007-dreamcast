@@ -11,14 +11,15 @@
  * matrix stack, the 16-vertex buffer transformed to clip space, the viewport, texture
  * coordinates scaled at vertex load (G_TEXTURE). The RDP's texture state (images, tiles,
  * TMEM loads, palettes) picks each triangle's texture (dc_tex.c), modulated by the vertex
- * colour. Lighting and texture generation as F3D does them; the combiner's first cycle
- * picks the colour source.
+ * colour. Lighting and texture generation as F3D does them; the combiner is evaluated per
+ * vertex into the PowerVR's colour and offset colour (texel * colour + offset), fog (G_FOG,
+ * the blender's fog cycle) folded into both.
  *
  * The PowerVR takes its opaque, punch-through and translucent polygons as three lists, each
  * sent whole: triangles are buffered per list while the display list is walked (the RDP
  * render mode picks the list), and sent in that order at the end of the frame. 2D: texture
- * rectangles (G_TEXRECT) and fill rectangles become screen-space quads. Triangles behind the
- * eye are still dropped rather than clipped.
+ * rectangles (G_TEXRECT) and fill rectangles become screen-space quads, as do raw RDP
+ * triangles (the sky's). Triangles are clipped against the near plane and the RDP's scissor.
  */
 #include "../ultra/dc_ultra.h"
 #include <dc/pvr.h>
@@ -43,6 +44,7 @@
 #define F3D_SETOTHERMODE_H 0xBA
 #define F3D_RDPHALF_2 0xB3
 #define F3D_RDPHALF_CONT 0xB2
+#define F3D_RDPHALF_1 0xB4
 #define RDP_TEXRECT 0xE4
 #define RDP_LOADTLUT 0xF0
 #define RDP_SETTILESIZE 0xF2
@@ -54,6 +56,7 @@
 #define RDP_SETFILLCOLOR 0xF7
 #define RDP_SETPRIMCOLOR 0xFA
 #define RDP_SETZIMG 0xFE
+#define RDP_SETSCISSOR 0xED
 #define RDP_SETCIMG 0xFF
 
 #define MTX_PROJECTION 0x01
@@ -84,6 +87,9 @@
 #define MV_L0 0x86
 #define MW_NUMLIGHT 0x02
 #define RDP_SETENVCOLOR 0xFB
+#define RDP_SETFOGCOLOR 0xF8
+#define GEO_FOG 0x00010000
+#define MW_FOG 0x08
 #define RDP_SETCOMBINE 0xFC
 
 /* Where a triangle's colour comes from, read from the combiner's first cycle (RGB):
@@ -132,6 +138,11 @@ static int sMvpDirty;
 static Vert sVerts[32];
 static float sVpScale[3], sVpTrans[3];
 static u32 sGeoMode, sPrim = 0xFFFFFFFF, sEnv = 0xFFFFFFFF, sFillColor, sCimg, sZimg;
+/* Fog: the RSP's factor and offset (G_MW_FOG) and the RDP's fog colour (RGBA) */
+static float sFogMul, sFogOff;
+/* The RDP's scissor, in N64 pixels: what is drawn outside it is clipped away */
+static float sScX0, sScY0, sScX1 = 320.0f, sScY1 = 240.0f;
+static u32 sFogColor;
 
 /* Lights (F3D): directional ones, then the ambient as light number sNumLights */
 typedef struct {
@@ -166,6 +177,7 @@ typedef struct {
     u16 w, h;
     u8 flip, clamp, depthcmp, zwrite;
     u8 bsrc, bdst; /* translucent list: PVR blend factors */
+    u8 spec;       /* the offset colour is added */
 } HdrKey;
 static HdrKey sLastKey[L_COUNT];
 static int sLastKeyValid[L_COUNT];
@@ -189,6 +201,7 @@ static void emit_header(int list, const HdrKey *k) {
         cxt.txr.env = list == L_OP ? PVR_TXRENV_MODULATE : PVR_TXRENV_MODULATEALPHA;
         cxt.txr.uv_flip = k->flip;
         cxt.txr.uv_clamp = k->clamp;
+        cxt.gen.specular = k->spec;
     } else {
         pvr_poly_cxt_col(&cxt, sListIds[list]);
     }
@@ -302,10 +315,10 @@ static void unpack(u32 rgba, float c[4]) {
 
 /* An RGB input (code per position: 0 a, 1 b, 2 c, 3 d) as a value for channel ch */
 static float rgb_input(int pos, u32 code, int ch, const float *comb, const float *shade, const float *prim,
-                       const float *env) {
+                       const float *env, float texel) {
     switch (code) {
         case 0: return comb[ch];
-        case 1: case 2: return 1.0f; /* TEXEL0, TEXEL1 */
+        case 1: case 2: return texel; /* TEXEL0, TEXEL1 */
         case 3: return prim[ch];
         case 4: return shade[ch];
         case 5: return env[ch];
@@ -315,7 +328,7 @@ static float rgb_input(int pos, u32 code, int ch, const float *comb, const float
     if (pos == 2) {
         switch (code) {
             case 7: return comb[3];
-            case 8: case 9: return 1.0f;
+            case 8: case 9: return texel;
             case 10: return prim[3];
             case 11: return shade[3];
             case 12: return env[3];
@@ -339,7 +352,8 @@ static float alpha_input(int pos, u32 code, const float *comb, const float *shad
     }
 }
 
-static u32 source_argb(u32 shade_argb) {
+/* The combiner's output for a vertex with every texel input at `texel` (1 or 0): as ARGB */
+static u32 combine(u32 shade_argb, float texel) {
     const int two = ((sOtherH >> 20) & 3) == 1;
     const u32 w0 = sCombW0, w1 = sCombW1;
     const u32 rgb[2][4] = {
@@ -363,10 +377,10 @@ static u32 source_argb(u32 shade_argb) {
     unpack(sEnv, env);
     for (cyc = 0; cyc < (two ? 2 : 1); cyc++) {
         for (ch = 0; ch < 3; ch++) {
-            const float a = rgb_input(0, rgb[cyc][0], ch, comb, shade, prim, env);
-            const float b = rgb_input(1, rgb[cyc][1], ch, comb, shade, prim, env);
-            const float c = rgb_input(2, rgb[cyc][2], ch, comb, shade, prim, env);
-            const float d = rgb_input(3, rgb[cyc][3], ch, comb, shade, prim, env);
+            const float a = rgb_input(0, rgb[cyc][0], ch, comb, shade, prim, env, texel);
+            const float b = rgb_input(1, rgb[cyc][1], ch, comb, shade, prim, env, texel);
+            const float c = rgb_input(2, rgb[cyc][2], ch, comb, shade, prim, env, texel);
+            const float d = rgb_input(3, rgb[cyc][3], ch, comb, shade, prim, env, texel);
 
             out[ch] = (a - b) * c + d;
         }
@@ -393,7 +407,7 @@ static u32 source_argb(u32 shade_argb) {
                 break;
             }
         }
-        if (i == nseen && nseen < 24) {
+        if (texel == 1.0f && i == nseen && nseen < 24) {
             seen[nseen][0] = w0, seen[nseen][1] = w1, seen[nseen][2] = (u32) two;
             nseen++;
             dc_log("comb %08x %08x two %d prim %08x env %08x shade %08x geo %08x othL %08x list %d -> %.2f %.2f %.2f "
@@ -405,6 +419,45 @@ static u32 source_argb(u32 shade_argb) {
     }
     return ((u32) (comb[3] * 255.0f + 0.5f) << 24) | ((u32) (comb[0] * 255.0f + 0.5f) << 16) |
            ((u32) (comb[1] * 255.0f + 0.5f) << 8) | (u32) (comb[2] * 255.0f + 0.5f);
+}
+
+static u32 source_argb(u32 shade_argb) {
+    return combine(shade_argb, 1.0f);
+}
+
+/* A vertex's colour for the PowerVR, which draws texel * base + offset (the offset only on
+   textured polygons): the combiner is linear in the texel for GoldenEye's formulas, so its
+   output with the texels at 0 is the offset and the difference to that with them at 1 is the
+   base (alpha: with them at 1, modulated by the texel's alpha). A sky's lerp from the
+   environment colour to the shade colour by the texel keeps its environment colour this way.
+   Then fog, the blender's first cycle mixing in the fog colour by the shade alpha (where the
+   RSP put the fog factor, G_FOG): both scaled by 1 - f, the fog colour * f added to the offset.
+   Untextured, the offset goes into the colour. */
+static void vertex_colors(u32 shade_argb, int textured, int fog, u32 *base, u32 *offset) {
+    const u32 one = combine(shade_argb, 1.0f);
+    const u32 zero = textured ? combine(shade_argb, 0.0f) : 0;
+    const float f = fog ? (shade_argb >> 24) / 255.0f : 0.0f;
+    u32 b = one & 0xFF000000, o = 0;
+    int sh;
+
+    for (sh = 0; sh < 24; sh += 8) {
+        const float c1 = (float) ((one >> sh) & 0xFF), c0 = (float) ((zero >> sh) & 0xFF);
+        const float fc = (float) ((sFogColor >> (sh + 8)) & 0xFF) * f;
+        float bc = textured ? c1 - c0 : c1, oc = textured ? c0 : 0.0f;
+
+        if (bc < 0.0f) {
+            bc = 0.0f; /* darker where the texel is brighter: not expressible */
+        }
+        bc *= 1.0f - f;
+        oc = oc * (1.0f - f) + fc;
+        if (!textured) {
+            bc += oc, oc = 0.0f;
+        }
+        b |= (u32) (bc > 255.0f ? 255 : (int) (bc + 0.5f)) << sh;
+        o |= (u32) (oc > 255.0f ? 255 : (int) (oc + 0.5f)) << sh;
+    }
+    *base = b;
+    *offset = o;
 }
 
 /* A list address as a pointer, or NULL if it does not point into RAM. Besides pointers and
@@ -526,6 +579,13 @@ static void load_vertices(const u32 *w0w1) {
         } else {
             o->argb = ((u32) v->cn[3] << 24) | ((u32) v->cn[0] << 16) | ((u32) v->cn[1] << 8) | v->cn[2];
         }
+        if (sGeoMode & GEO_FOG) {
+            /* The RSP's fog factor, in the shade alpha: z/w * multiplier + offset, 0-255 */
+            float a = o->w > 0.0f ? o->z / o->w * sFogMul + sFogOff : 0.0f;
+
+            a = a < 0.0f ? 0.0f : a > 255.0f ? 255.0f : a;
+            o->argb = (o->argb & 0x00FFFFFF) | ((u32) a << 24);
+        }
     }
 }
 
@@ -586,12 +646,13 @@ static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
     return 0;
 }
 
-/* The planes a triangle is clipped against, as the RSP clips: the near plane (z >= -w) and a
-   guard band of twice the screen around it (|x|, |y| <= 2w: the screen's edges are x, y = +-w).
-   What lies beyond the guard band would only be off screen, but unclipped, a vertex close to the
-   eye projects to enormous screen coordinates, which the PVR does not take (the polygon is lost
-   or drawn wrongly). Each function: the vertex's distance to the plane, >= 0 inside. */
-#define GUARD 2.0f
+/* The planes a triangle is clipped against: the near plane (z >= -w), as the RSP clips, then
+   the RDP's scissor rectangle, its edges as planes in clip space (screen x = x/w * scale +
+   translation, so x >= left is x * scale + (translation - left) * w >= 0, w > 0 past the near
+   plane). Besides cutting what the scissor leaves out (GoldenEye's letterboxed views), it keeps
+   the PowerVR from the enormous screen coordinates of vertices close to the eye, which it does
+   not take (the polygon is lost or drawn wrongly). Each function: the vertex's distance to the
+   plane, >= 0 inside. */
 #define CLIP_PLANES 5
 #define CLIP_MAX (3 + CLIP_PLANES)
 
@@ -600,13 +661,13 @@ static float plane_dist(const Vert *v, int plane) {
         case 0:
             return v->z + v->w;
         case 1:
-            return GUARD * v->w - v->x;
+            return v->x * sVpScale[0] + (sVpTrans[0] - sScX0) * v->w;
         case 2:
-            return GUARD * v->w + v->x;
+            return (sScX1 - sVpTrans[0]) * v->w - v->x * sVpScale[0];
         case 3:
-            return GUARD * v->w - v->y;
+            return (sVpTrans[1] - sScY0) * v->w - v->y * sVpScale[1];
         default:
-            return GUARD * v->w + v->y;
+            return v->y * sVpScale[1] + (sScY1 - sVpTrans[1]) * v->w;
     }
 }
 
@@ -639,6 +700,7 @@ static void draw_poly(const Vert *const *v, int n) {
     const Tile *tile = NULL;
     HdrKey hk;
     float fs = 1.0f, ft = 1.0f, os = 0.0f, ot = 0.0f, iw2 = 0.0f, ih2 = 0.0f;
+    u32 base[CLIP_MAX], offset[CLIP_MAX];
     int k, list;
 
     if (sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) {
@@ -666,6 +728,17 @@ static void draw_poly(const Vert *const *v, int n) {
     if (sTexOn && sCombUsesTex && tile_texture(&sTiles[sTexTile & 7], &tex, &hk)) {
         tile = &sTiles[sTexTile & 7];
     }
+    {
+        /* Fog: the first cycle's blender is fog colour * shade alpha + the pixel * (1 - it) */
+        const int fog = ((sOtherL >> 30) & 3) == 3 && ((sOtherL >> 26) & 3) == 2;
+
+        for (k = 0; k < n; k++) {
+            const Vert *p = v[(k & 1) ? (k + 1) / 2 : (k == 0 ? 0 : n - k / 2)];
+
+            vertex_colors(p->argb, tile != NULL, fog, &base[k], &offset[k]);
+            hk.spec |= offset[k] != 0;
+        }
+    }
     emit_header(list, &hk);
     if (tile != NULL) {
         fs = shift_factor(tile->shifts);
@@ -685,13 +758,13 @@ static void draw_poly(const Vert *const *v, int n) {
         pv.z = iw;
         pv.u = tile != NULL ? (p->s * fs - os) * iw2 : 0.0f;
         pv.v = tile != NULL ? (p->t * ft - ot) * ih2 : 0.0f;
-        pv.argb = source_argb(p->argb);
+        pv.argb = base[k];
         if (list == L_OP) {
             pv.argb |= 0xFF000000;
         } else if (sAlphaScale != 1.0f) {
             pv.argb = (pv.argb & 0x00FFFFFF) | ((u32) ((pv.argb >> 24) * sAlphaScale) << 24);
         }
-        pv.oargb = 0;
+        pv.oargb = offset[k];
         emit(list, &pv);
     }
 }
@@ -767,6 +840,26 @@ static void quad(float x0, float y0, float x1, float y1, const Tile *tile, float
     pvr_vertex_t pv;
     int k;
 
+    {
+        /* Clipped to the scissor, the texture coordinates with it */
+        const float ds = x1 != x0 ? (s1 - s0) / (x1 - x0) : 0.0f, dt = y1 != y0 ? (t1 - t0) / (y1 - y0) : 0.0f;
+
+        if (x0 < sScX0) {
+            s0 += (sScX0 - x0) * ds, x0 = sScX0;
+        }
+        if (y0 < sScY0) {
+            t0 += (sScY0 - y0) * dt, y0 = sScY0;
+        }
+        if (x1 > sScX1) {
+            s1 -= (x1 - sScX1) * ds, x1 = sScX1;
+        }
+        if (y1 > sScY1) {
+            t1 -= (y1 - sScY1) * dt, y1 = sScY1;
+        }
+        if (x1 <= x0 || y1 <= y0) {
+            return;
+        }
+    }
     memset(&hk, 0, sizeof(hk));
     hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
     hk.zwrite = 0;
@@ -877,6 +970,173 @@ static int strip_add(float x0, float x1, float y0, float s0, float s1, const Til
     return 1;
 }
 
+/* Raw RDP triangles, sent through the RSP as RDPHALF_1 (high word) + RDPHALF_CONT (low word)
+   pairs (GoldenEye's sky: sky.c works out the edges and the colour and texture gradients on
+   the CPU). The command: 4 double words of edges (YL, YM, YH in s11.2; XL, XH, XM and their
+   slopes in s15.16), then 8 of shade (RGBA, d/dx, d/de along the major edge, d/dy: 16-bit
+   integer halves, then fractions) if bit 2, then 8 of texture (S, T, W likewise) if bit 1,
+   then 2 of depth if bit 0. The triangle's three corners are taken back from the edges, each
+   with its colour and S/T/W from the gradients; the PowerVR interpolates them again
+   (perspective-correct, from W). */
+static u32 sRdp[44];
+static int sRdpCount, sRdpNeed;
+static u32 sRdpHi;
+
+static float rdp_fixed(u32 ints, u32 fracs, int lo) {
+    const u32 i = lo ? ints & 0xFFFF : ints >> 16, f = lo ? fracs & 0xFFFF : fracs >> 16;
+
+    return (float) (s32) ((i << 16) | f) * (1.0f / 65536.0f);
+}
+
+/* Attribute k (0-3) of a block of 8 double words at a: value, d/dx, d/de */
+static void rdp_attr(const u32 *a, int k, float out[3]) {
+    const int word = k >> 1, lo = k & 1;
+
+    out[0] = rdp_fixed(a[0 * 2 + word], a[2 * 2 + word], lo);
+    out[1] = rdp_fixed(a[1 * 2 + word], a[3 * 2 + word], lo);
+    out[2] = rdp_fixed(a[4 * 2 + word], a[6 * 2 + word], lo);
+}
+
+/* The RDP interpolates colour linearly on the screen, the PowerVR with perspective (from the
+   same 1/w as the texture): over a sky whose W falls twentyfold to the horizon, the corner
+   nearest the eye would colour nearly all of it. So each triangle is cut into a grid of small
+   ones, every corner's colour and S/T/W worked out from the gradients */
+#define RDP_GRID 8
+
+typedef struct {
+    const u32 *shade, *tex;
+    u32 cmd;
+    float yh0, xh, dxhdy;
+} RdpTri;
+
+/* Colour (ARGB from the shade gradients, white without) and S/T/W at a point on the screen */
+static u32 rdp_eval(const RdpTri *r, float x, float y, float stw[3]) {
+    const float dy = y - r->yh0, dx = x - (r->xh + r->dxhdy * dy);
+    float g[3];
+    u32 argb = 0xFFFFFFFF;
+    int a;
+
+    if (r->cmd & 4) {
+        argb = 0;
+        for (a = 0; a < 4; a++) {
+            float c;
+
+            rdp_attr(r->shade, a, g);
+            c = g[0] + g[2] * dy + g[1] * dx;
+            c = c < 0.0f ? 0.0f : c > 255.0f ? 255.0f : c;
+            argb |= (u32) c << (a == 3 ? 24 : 16 - a * 8);
+        }
+    }
+    for (a = 0; a < 3; a++) {
+        stw[a] = 0.0f;
+        if (r->cmd & 2) {
+            rdp_attr(r->tex, a, g);
+            stw[a] = g[0] + g[2] * dy + g[1] * dx;
+        }
+    }
+    return argb;
+}
+
+static void rdp_triangle(void) {
+    const u32 *e = sRdp;
+    RdpTri r;
+    const int tile_idx = (e[0] >> 16) & 7;
+    float y[3], px5[5], py5[5];
+    DcTex tex;
+    HdrKey hk;
+    const Tile *tile = &sTiles[tile_idx];
+    const int list = pick_list();
+    const int fog = ((sOtherL >> 30) & 3) == 3 && ((sOtherL >> 26) & 3) == 2;
+    const u32 geo = sGeoMode;
+    int textured = 0, i, j, k;
+    float fs = 1, ft = 1, os = 0, ot = 0;
+
+    r.cmd = (e[0] >> 24) & 0x3F;
+    r.shade = &e[8];
+    r.tex = &e[(r.cmd & 4) ? 24 : 8];
+    {
+        const s32 yl = (s32) ((e[0] & 0x3FFF) << 18) >> 18, ym = (s32) (((e[1] >> 16) & 0x3FFF) << 18) >> 18;
+        const s32 yh = (s32) ((e[1] & 0x3FFF) << 18) >> 18;
+
+        y[0] = yh / 4.0f, y[1] = ym / 4.0f, y[2] = yl / 4.0f;
+    }
+    r.xh = (float) (s32) e[4] / 65536.0f;
+    r.dxhdy = (float) (s32) e[5] / 65536.0f;
+    r.yh0 = floorf(y[0]); /* XH and XM are given on the top vertex's scanline */
+    {
+        /* The shape: the major edge H from YH to YL, the edge M from YH to YM, then L from YM
+           to YL. A triangle when M starts where H does, else a trapezoid (flat top) or more:
+           its corners in order around, H's top, M's top, M's end (XL), L's end, H's end */
+        const float xl = (float) (s32) e[2] / 65536.0f, dxldy = (float) (s32) e[3] / 65536.0f;
+        const float xm = (float) (s32) e[6] / 65536.0f, dxmdy = (float) (s32) e[7] / 65536.0f;
+
+        px5[0] = r.xh + r.dxhdy * (y[0] - r.yh0), py5[0] = y[0];
+        px5[1] = xm + dxmdy * (y[0] - r.yh0), py5[1] = y[0];
+        px5[2] = xl, py5[2] = y[1];
+        px5[3] = xl + dxldy * (y[2] - y[1]), py5[3] = y[2];
+        px5[4] = r.xh + r.dxhdy * (y[2] - r.yh0), py5[4] = y[2];
+    }
+
+    memset(&hk, 0, sizeof(hk));
+    hk.depthcmp = PVR_DEPTHCMP_ALWAYS; /* no depth coefficients: the RDP did not test them */
+    hk.bsrc = (u8) sBlendSrc;
+    hk.bdst = (u8) sBlendDst;
+    combiner_eval();
+    if ((r.cmd & 2) && sCombUsesTex && tile_texture(tile, &tex, &hk)) {
+        textured = 1;
+        fs = shift_factor(tile->shifts), ft = shift_factor(tile->shiftt);
+        os = tile->uls / 4.0f, ot = tile->ult / 4.0f;
+    }
+    hk.spec = 1;
+    emit_header(list, &hk);
+    sGeoMode |= GEO_SHADE; /* the shade is the command's own */
+    for (k = 1; k < 4; k++) {
+        /* A fan from H's top; each piece that is not flat, as a grid */
+        const float x[3] = { px5[0], px5[k], px5[k + 1] }, y[3] = { py5[0], py5[k], py5[k + 1] };
+
+        if (fabsf((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])) < 0.05f) {
+            continue;
+        }
+    for (j = 0; j < RDP_GRID; j++) {
+        for (i = 0; i + j < RDP_GRID; i++) {
+            /* Grid points by their barycentric steps from corner 0 along 0-1 (i) and 0-2 (j):
+               the triangle (i, j) (i+1, j) (i, j+1), and the one beside it if inside */
+            const int tris = i + j + 1 < RDP_GRID ? 2 : 1;
+            int q, c;
+
+            for (q = 0; q < tris; q++) {
+                static const int pts[2][3][2] = { { { 0, 0 }, { 1, 0 }, { 0, 1 } }, { { 1, 0 }, { 1, 1 }, { 0, 1 } } };
+
+                for (c = 0; c < 3; c++) {
+                    const float fi = (float) (i + pts[q][c][0]) / RDP_GRID, fj = (float) (j + pts[q][c][1]) / RDP_GRID;
+                    const float px = x[0] + (x[1] - x[0]) * fi + (x[2] - x[0]) * fj;
+                    const float py = y[0] + (y[1] - y[0]) * fi + (y[2] - y[0]) * fj;
+                    float stw[3];
+                    const u32 shade = rdp_eval(&r, px, py, stw);
+                    /* W: 1/w, 0x7FFF for 1 (s15.16 here); S and T: s10.5 texels times it */
+                    const float w = stw[2] > 1.0f ? stw[2] : 1.0f;
+                    pvr_vertex_t pv;
+                    u32 base, offset;
+
+                    vertex_colors(shade, textured, fog, &base, &offset);
+                    pv.flags = c == 2 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+                    pv.x = px * SCALE;
+                    pv.y = py * SCALE;
+                    pv.z = (r.cmd & 2) ? w * (1.0f / 32768.0f) * 1e-4f : Z_2D;
+                    pv.u = textured ? (stw[0] / w * 1024.0f * fs - os) / tex.w : 0.0f;
+                    pv.v = textured ? (stw[1] / w * 1024.0f * ft - ot) / tex.h : 0.0f;
+                    pv.argb = list == L_OP ? (base | 0xFF000000) : base;
+                    pv.oargb = offset;
+                    emit(list, &pv);
+                }
+            }
+        }
+    }
+    }
+    sGeoMode = geo;
+    sTris++;
+}
+
 static void walk(const u32 *dl) {
     const u32 *stack[DL_DEPTH];
     int depth = 0, cmds = 0;
@@ -908,6 +1168,9 @@ static void walk(const u32 *dl) {
             case F3D_MOVEWORD:
                 if ((w0 & 0xFF) == MW_SEGMENT) {
                     sSegments[(((w0 >> 8) & 0xFFFF) / 4) & 0x0F] = (w1 & 0x1FFFFFFF) ? (w1 | 0x80000000) : 0;
+                } else if ((w0 & 0xFF) == MW_FOG) {
+                    sFogMul = (float) (s16) (w1 >> 16);
+                    sFogOff = (float) (s16) (w1 & 0xFFFF);
                 } else if ((w0 & 0xFF) == MW_NUMLIGHT) {
                     sNumLights = (int) ((w1 & 0x7FFFFFFF) / 32) - 1;
                     if (sNumLights < 0 || sNumLights > 7) {
@@ -1131,8 +1394,31 @@ static void walk(const u32 *dl) {
                      source_argb(0xFFFFFFFF));
                 break;
             }
+            case F3D_RDPHALF_1:
+                sRdpHi = w1;
+                if (sRdpCount == 0 && ((w1 >> 24) & 0x38) == 0x08) {
+                    const u32 c = (w1 >> 24) & 7;
+
+                    sRdpNeed = 4 + ((c & 4) ? 8 : 0) + ((c & 2) ? 8 : 0) + ((c & 1) ? 2 : 0);
+                }
+                break;
+            case F3D_RDPHALF_CONT:
+            case F3D_RDPHALF_2: /* the command's last double word */
+                if (sRdpNeed != 0) {
+                    sRdp[sRdpCount * 2] = sRdpHi;
+                    sRdp[sRdpCount * 2 + 1] = w1;
+                    if (++sRdpCount == sRdpNeed) {
+                        strip_flush();
+                        rdp_triangle();
+                        sRdpCount = sRdpNeed = 0;
+                    }
+                }
+                break;
             case RDP_SETENVCOLOR:
                 sEnv = w1;
+                break;
+            case RDP_SETFOGCOLOR:
+                sFogColor = w1;
                 break;
             case RDP_SETCOMBINE:
                 sCombW0 = w0;
@@ -1154,6 +1440,11 @@ static void walk(const u32 *dl) {
             case RDP_SETZIMG:
                 sZimg = w1;
                 break;
+            case RDP_SETSCISSOR:
+                strip_flush();
+                sScX0 = ((w0 >> 12) & 0xFFF) / 4.0f, sScY0 = (w0 & 0xFFF) / 4.0f;
+                sScX1 = ((w1 >> 12) & 0xFFF) / 4.0f, sScY1 = (w1 & 0xFFF) / 4.0f;
+                break;
             case RDP_FILLRECT: {
                 /* Over the Z buffer: nothing to draw. A fill of the colour buffer over most of
                    the screen: the background colour. Otherwise a quad (fill mode: the fill
@@ -1162,8 +1453,8 @@ static void walk(const u32 *dl) {
                 const float x0 = ((w1 >> 12) & 0xFFF) / 4.0f, y0 = (w1 & 0xFFF) / 4.0f;
                 const int fill = ((sOtherH >> 20) & 3) == CYC_FILL;
 
-                if (sCimg == sZimg) {
-                    break;
+                if ((sCimg & 0x1FFFFFFF) == (sZimg & 0x1FFFFFFF)) {
+                    break; /* the depth buffer's clear (set as a physical address, or virtual) */
                 }
                 strip_flush();
                 if (fill && x1 - x0 >= 300.0f && y1 - y0 >= 200.0f) {
@@ -1232,6 +1523,9 @@ void dc_gfx_run_task(OSTask *task) {
     dc_tex_new_frame();
 
     sStrip.rows = 0;
+    sRdpCount = sRdpNeed = 0;
+    sScX0 = sScY0 = 0.0f;
+    sScX1 = 640.0f / sScale, sScY1 = 480.0f / sScale;
     walk(dl);
     strip_flush();
 

@@ -468,11 +468,36 @@ Intro sequence and stability:
   the one 4-word record it is given; on the N64 the caller's padding after the record took
   the rest, here the saved return address was zeroed and the return went to address 0 (the
   boot ROM: Flycast restarts, no exception). A fixup clears one record.
-- **Clipping as the RSP clips:** against the near plane (z >= -w) and a guard band of twice the
-  screen (|x|, |y| <= 2w), plane after plane (Sutherland-Hodgman: position, texture coordinates
-  and colour interpolated), the polygon left (up to 8 vertices) sent as one zigzag strip. A
-  first version clipped at w = 0.01 only: vertices just in front of the eye projected to
-  enormous screen coordinates (whole-screen triangles over the logos and the cast).
+- **Clipping as the RSP clips:** against the near plane (z >= -w) and the edges of the RDP's
+  scissor (`G_SETSCISSOR`) as planes in clip space, plane after plane (Sutherland-Hodgman:
+  position, texture coordinates and colour interpolated), the polygon left (up to 8 vertices)
+  sent as one zigzag strip; 2D rectangles are cut to the scissor too. A first version clipped
+  at w = 0.01 only: vertices just in front of the eye projected to enormous screen coordinates
+  (whole-screen triangles over the logos and the cast). A guard band of twice the screen came
+  next; the scissor replaced it when the demos showed the level spilling over the letterbox
+  bars of their 440x330 frame (the view is the 180 lines from y = 30).
+- **Combiner as colour plus offset:** the combiner is evaluated per vertex twice, with the texel
+  inputs at 1 and at 0. The PowerVR draws texel * colour + offset colour (on textured
+  polygons), so the result at 0 is the offset and the difference the colour: exact for
+  formulas linear in the texel. The sky's lerp from the environment colour (the fog blue) to
+  the shade colour by the cloud texel needs it; with the texel as a plain factor the sky came
+  out as the cloud colour.
+- **Fog:** `G_FOG` puts the RSP's fog factor in the shade alpha (z/w times the `G_MW_FOG`
+  multiplier plus its offset, 0-255); a blender whose first cycle is fog colour by shade alpha
+  (`G_RM_FOG_SHADE_A`) mixes the fog colour (`G_SETFOGCOLOR`) in. Folded into the two colours:
+  both scaled by 1 - f, the fog colour times f added to the offset.
+- **Raw RDP triangles (the sky):** `sky.c` works out its triangles' edges and colour and
+  texture gradients itself and sends the RDP command through the RSP, a double word at a time
+  (`G_RDPHALF_1` high word, `G_RDPHALF_CONT` low word, `G_RDPHALF_2` for the last). Decoded:
+  the corners from the edges (XH/XM on the top vertex's scanline; with XM apart from XH, a
+  flat-topped trapezoid, so up to five corners), colour and S/T/W at each from the gradients.
+  The RDP interpolates colour linearly on the screen, the PowerVR with perspective from the
+  same 1/w as the texture: over a sky whose W falls twentyfold to the horizon the top corner's
+  colour covered nearly all of it, so each piece is cut into an 8x8 grid of triangles.
+- **The depth buffer's clear:** the game sets the colour image to the depth buffer as a
+  physical address (`0x0C...`) where the depth image is virtual: compared as written, the clear
+  (`0xFFFC`) became a white background (the white sky behind the level, white frames between
+  scenes).
 - **Background plane depth:** KallistiOS puts it at 1/w = 0.0001; the N64's w runs far larger
   than a Dreamcast game's (1/w down to 1e-8), so it is set to 0 (`pvr_set_zclip`).
 - **Stage setup files (`dc/src/dc_setup.c`):** converted section by section as the game walks
