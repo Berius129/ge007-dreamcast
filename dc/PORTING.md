@@ -498,6 +498,12 @@ Intro sequence and stability:
   the monitors' screens on their cases) lie on the surface they mark. The RDP lets them through
   at equal depth; here they are drawn with 1/w scaled by 1.0005 and an equal-or-nearer test, or
   the two fought over each pixel (flickering arrows, monitors showing their grey case).
+- **Two textures multiplied (explosions):** the explosion frames combine TEXEL0 * TEXEL1 in
+  their first cycle (`G_CC_INTERFERENCE`): a 56x56 IA8 smoke image by a 16x14 RGBA16 fire
+  colour image on the next tile, read four times slower (its shift 2) and clamped. The
+  PowerVR takes one texture, so the cache makes their product (`DcTexKey`'s second texture:
+  read through the tiles' shifts and origins, bilinear like the RDP's sampler); drawn with the
+  smoke alone they were white clouds, and with the fire read texel by texel, blocks.
 - **The depth buffer's clear:** the game sets the colour image to the depth buffer as a
   physical address (`0x0C...`) where the depth image is virtual: compared as written, the clear
   (`0xFFFC`) became a white background (the white sky behind the level, white frames between

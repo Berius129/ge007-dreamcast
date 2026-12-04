@@ -602,8 +602,8 @@ static float shift_factor(u8 shift) {
     return shift <= 10 ? 1.0f / (float) (1 << shift) : (float) (1 << (16 - shift));
 }
 
-/* The texture of a tile into the header key; FALSE if it cannot be had (then untextured) */
-static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
+/* What a tile's texels are, as a texture cache key */
+static void tile_key(const Tile *tile, DcTexKey *out) {
     DcTexKey key;
 
     {
@@ -637,6 +637,49 @@ static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
                 key.pad = tlut_mode == 3; /* IA16 entries */
             }
         }
+        *out = key;
+    }
+}
+
+/* Two-cycle combiners whose first cycle is TEXEL0 * TEXEL1 (G_CC_INTERFERENCE: the explosions'
+   smoke times their fire colours): the PowerVR takes one texture, so it is their product */
+static int combiner_texel_product(void) {
+    const u32 a = (sCombW0 >> 20) & 15, b = (sCombW1 >> 28) & 15, c = (sCombW0 >> 15) & 31, d = (sCombW1 >> 15) & 7;
+
+    return ((sOtherH >> 20) & 3) == 1 && b >= 8 && d == 7 && ((a == 1 && c == 2) || (a == 2 && c == 1));
+}
+
+/* The texture of a tile into the header key; FALSE if it cannot be had (then untextured) */
+static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
+    DcTexKey key;
+
+    tile_key(tile, &key);
+    if (tile == &sTiles[sTexTile & 7] && combiner_texel_product()) {
+        /* TEXEL1 is the next tile, read where TEXEL0 is: its coordinates are the vertex's
+           through its own shift and origin, so TEXEL0's texel x maps to (x + uls0) * f1 / f0
+           - uls1 (f: the shift's factor) */
+        const Tile *t1 = &sTiles[(sTexTile + 1) & 7];
+        DcTexKey k1;
+
+        tile_key(t1, &k1);
+        if (k1.src != NULL) {
+            const int s0 = tile->shifts > 10 ? tile->shifts - 16 : tile->shifts;
+            const int t0 = tile->shiftt > 10 ? tile->shiftt - 16 : tile->shiftt;
+            const int s1 = t1->shifts > 10 ? t1->shifts - 16 : t1->shifts;
+            const int tt1 = t1->shiftt > 10 ? t1->shiftt - 16 : t1->shiftt;
+
+            key.src2 = k1.src;
+            key.tlut2 = k1.tlut;
+            key.w2 = k1.w, key.h2 = k1.h, key.stride2 = k1.stride, key.dxt2 = k1.dxt;
+            key.fmt2 = k1.fmt, key.siz2 = k1.siz, key.pad2 = k1.pad, key.block2 = k1.block;
+            key.shift2_s = (s8) (s1 - s0);
+            key.shift2_t = (s8) (tt1 - t0);
+            key.off2_s = (s16) (((tile->uls >> 2) >> (key.shift2_s > 0 ? key.shift2_s : 0)) - (t1->uls >> 2));
+            key.off2_t = (s16) (((tile->ult >> 2) >> (key.shift2_t > 0 ? key.shift2_t : 0)) - (t1->ult >> 2));
+            key.clamp2 = ((t1->cms & 2) ? 1 : 0) | ((t1->cmt & 2) ? 2 : 0);
+        }
+    }
+    {
         if (dc_tex_get(&key, tex)) {
             hk->vram = tex->vram;
             hk->fmt = tex->fmt;

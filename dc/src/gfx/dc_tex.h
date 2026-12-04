@@ -18,6 +18,17 @@ typedef struct {
     u8 be;             /* set by dc_tex_get: big-endian texels (inside a model file) */
     u8 block;          /* loaded by LOADBLOCK (else LOADTILE: rows as they are) */
     u16 dxt;           /* LOADBLOCK's dxt: which words it swaps while loading */
+    /* A second texture multiplied in (a combiner of TEXEL0 * TEXEL1: the explosions' smoke by
+       their fire colours), NULL src2 for none: read at this one's texel (x, y) shifted right by
+       shift2 (TEXEL1's tile steps that much slower), plus off2; clamp2 bits 0/1 clamp it in s/t
+       (else it repeats) */
+    const void *src2;
+    const u16 *tlut2;
+    u16 w2, h2, stride2, dxt2;
+    u8 fmt2, siz2, pad2, block2;
+    s8 shift2_s, shift2_t;
+    s16 off2_s, off2_t;
+    u8 clamp2, n64words2, be2, pad3;
 } DcTexKey;
 
 typedef struct {

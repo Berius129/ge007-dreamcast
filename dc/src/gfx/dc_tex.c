@@ -21,6 +21,7 @@
 #include <dc/pvr.h>
 #include "dc_tex.h"
 #include <malloc.h>
+#include <math.h>
 
 #define CACHE_SIZE 512 /* also the size of sStale */
 
@@ -283,6 +284,9 @@ static u16 texel(const DcTexKey *k, int x, int y) {
 static u32 pvr_format(const DcTexKey *k) {
     const int fs = (k->fmt << 2) | k->siz;
 
+    if (k->src2 != NULL) {
+        return PVR_TXRFMT_ARGB4444; /* a product */
+    }
     if (fs == ((0 << 2) | 2) || (k->fmt == 2 && !k->pad)) {
         return PVR_TXRFMT_ARGB1555;
     }
@@ -346,10 +350,83 @@ static u32 checksum(const DcTexKey *k) {
 /* Converts the source into a VRAM texture of w x h (powers of two). Past the source's size:
    a power-of-two source smaller than the PVR's minimum (8) repeats itself, so a tiled
    texture keeps its period; any other repeats its edge */
+/* The second texture of a product, as a key of its own */
+static void second_key(const DcTexKey *k, DcTexKey *k2) {
+    memset(k2, 0, sizeof(*k2));
+    k2->src = k->src2;
+    k2->tlut = k->tlut2;
+    k2->w = k->w2, k2->h = k->h2, k2->stride = k->stride2, k2->dxt = k->dxt2;
+    k2->fmt = k->fmt2, k2->siz = k->siz2, k2->pad = k->pad2, k2->block = k->block2;
+    k2->n64words = k->n64words2, k2->be = k->be2;
+}
+
+/* A converted texel (ARGB1555 or 4444) as 8-bit channels */
+static void unpack_px(u16 px, int is1555, u32 c[4]) {
+    if (is1555) {
+        c[0] = (px & 0x8000) ? 255 : 0;
+        c[1] = ((px >> 10) & 31) * 255 / 31, c[2] = ((px >> 5) & 31) * 255 / 31, c[3] = (px & 31) * 255 / 31;
+    } else {
+        c[0] = (px >> 12) * 17, c[1] = ((px >> 8) & 15) * 17, c[2] = ((px >> 4) & 15) * 17, c[3] = (px & 15) * 17;
+    }
+}
+
+/* Texel (x, y) of the second texture, in its addressing (clamped or repeating) */
+static void second_texel(const DcTexKey *k, const DcTexKey *k2, int x2, int y2, u32 c[4]) {
+    if (k->clamp2 & 1) {
+        x2 = x2 < 0 ? 0 : x2 >= k2->w ? k2->w - 1 : x2;
+    } else {
+        x2 = ((x2 % k2->w) + k2->w) % k2->w;
+    }
+    if (k->clamp2 & 2) {
+        y2 = y2 < 0 ? 0 : y2 >= k2->h ? k2->h - 1 : y2;
+    } else {
+        y2 = ((y2 % k2->h) + k2->h) % k2->h;
+    }
+    unpack_px(texel(k2, x2, y2), pvr_format(k2) == PVR_TXRFMT_ARGB1555, c);
+}
+
+/* Texel (x, y) of a product: the first texture's times the second's where its sampler would
+   read it, filtered as the RDP filters it (bilinear: the second steps 2^shift2 times slower,
+   a texel of it spread over several of the first) */
+static u16 product_texel(const DcTexKey *k, const DcTexKey *k2, int x, int y) {
+    const float sx = k->shift2_s >= 0 ? 1.0f / (float) (1 << k->shift2_s) : (float) (1 << -k->shift2_s);
+    const float sy = k->shift2_t >= 0 ? 1.0f / (float) (1 << k->shift2_t) : (float) (1 << -k->shift2_t);
+    const float fx = (x + 0.5f) * sx - 0.5f + k->off2_s, fy = (y + 0.5f) * sy - 0.5f + k->off2_t;
+    const int x0 = (int) floorf(fx), y0 = (int) floorf(fy);
+    const float ax = fx - x0, ay = fy - y0;
+    u32 a[4], c00[4], c10[4], c01[4], c11[4];
+    float b[4];
+    int i;
+
+    unpack_px(texel(k, x, y), pvr_format(k) == PVR_TXRFMT_ARGB1555, a);
+    second_texel(k, k2, x0, y0, c00);
+    second_texel(k, k2, x0 + 1, y0, c10);
+    second_texel(k, k2, x0, y0 + 1, c01);
+    second_texel(k, k2, x0 + 1, y0 + 1, c11);
+    for (i = 0; i < 4; i++) {
+        b[i] = (c00[i] * (1 - ax) + c10[i] * ax) * (1 - ay) + (c01[i] * (1 - ax) + c11[i] * ax) * ay;
+    }
+    return to_4444((u32) (a[1] * b[1] / 255.0f), (u32) (a[2] * b[2] / 255.0f), (u32) (a[3] * b[3] / 255.0f),
+                   (u32) (a[0] * b[0] / 255.0f));
+}
+
 static void convert(const DcTexKey *k, pvr_ptr_t vram, u16 w, u16 h) {
     const int rx = (k->w & (k->w - 1)) == 0, ry = (k->h & (k->h - 1)) == 0;
     int x, y;
 
+    if (k->src2 != NULL) {
+        DcTexKey k1 = *k, k2;
+
+        k1.src2 = NULL;
+        second_key(k, &k2);
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                sBuf[y * w + x] = product_texel(&k1, &k2, rx ? x % k->w : x, ry ? y % k->h : y);
+            }
+        }
+        pvr_txr_load(sBuf, vram, (size_t) w * h * 2);
+        return;
+    }
     for (y = 0; y < h; y++) {
         for (x = 0; x < w; x++) {
             sBuf[y * w + x] = texel(k, rx ? x % k->w : x, ry ? y % k->h : y);
@@ -370,6 +447,10 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
     kk = *k;
     kk.n64words = in_c_data(k->src);
     kk.be = !kk.n64words && in_be(k->src);
+    if (kk.src2 != NULL) {
+        kk.n64words2 = in_c_data(kk.src2);
+        kk.be2 = !kk.n64words2 && in_be(kk.src2);
+    }
     k = &kk;
     for (i = 0; i < sCount; i++) {
         if (memcmp(&sCache[i].key, k, sizeof(*k)) == 0) {
