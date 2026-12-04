@@ -516,6 +516,16 @@ Intro sequence and stability:
     `fixups.py`. At block 354 Bond's shot hit an object (type 0x3F) on the N64 (`objHit`,
     which ends the shot); on the port it went through to the wall behind, whose impact drew
     228 more random numbers.
+- **The other demos** (`DC_DEMO=n`, one log line `demo: out of sync at block N` when one
+  fades out: `demo_sync_log` in `fixups.py`):
+  - `WeaponStats.b44[4]` (recoil timings) shares a union with `s32 RecoilSpeed`, which the
+    stats table initialises (`0x04080300`): here the word is little-endian, so N64 byte k is
+    `b44[k ^ 3]` (`recoil_bytes`). Read as written, the PP7 left its recoil after 3 ticks
+    instead of 12 and fired again a frame early (Facility's second demo, block 36);
+    with it Frigate 1 and Train came into sync too: 11 of the 14 demos replay to the end;
+  - still out of sync: Dam 2 (block 68), Facility 3 (103), Runway 1 (365), Bunker 2 (618).
+  - N64 addresses used for the gun: `gunTickHandState` 0x7F064B28,
+    `g_CurrentPlayer` at 0x8007A0B0 (hands at +2160, 936 bytes each, as here).
 - **The N64 reference: ares (nightly) and its GDB server.** `toolchain/ares-nightly/` (not in
   git), started with `--setting Developer/DebugServerEnabled=true` (port 9123, IPv4),
   `Boot/AwaitGDBClient=true` and `Input/Defocus=Block`, and given the focus back to the app
@@ -527,8 +537,10 @@ Intro sequence and stability:
     (0x80024460) that picks the demo wanted;
   - number blocks by `address_demo_loaded` (0x8008C5F4: the ROM address of the next
     block), walked from the ROM, rather than by counting breakpoint stops: until near the
-    block of interest, halt every 0.7 s and read it, with no breakpoint set. Hundreds of
+    block of interest, halt every 0.3 s and read it, with no breakpoint set. Hundreds of
     stops left the game hung (a still frame at 60 VPS);
+  - get past a breakpoint with a breakpoint on the next instruction and a continue, not a
+    single step: ares stepping into an exception left the game at 0x80000180 for good;
   - a breakpoint on `randomGetNext` (0x7000A450) logs each call's return address and seed.
     It misses calls, but the seeds alone line the N64's calls up with the port's
     (`dc_random.c` can log the same), and the first one whose caller differs is the place.

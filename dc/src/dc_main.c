@@ -255,6 +255,9 @@ void dc_hang(const char *file, int line) {
 #endif
 extern u32 randomGetNext(void);
 
+/* the blocks the demo playing has replayed (ramromreplay.c, by a fixup: its sync log) */
+s32 dc_demo_blocks;
+
 s32 dc_demo_pick(s32 count) {
     const u32 r = randomGetNext();
 

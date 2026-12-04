@@ -279,6 +279,21 @@ def gfx_command_reads(text, path):
     return mark + "\n" + text
 
 
+@fix("src/game/gunfire.c")
+def recoil_bytes(text, path):
+    # WeaponStats' recoil timings: s8 b44[4] in a union with s32 RecoilSpeed, which the stats
+    # table initialises (0x04080300: b44[0] = 4 on the N64). Here the word is little-endian,
+    # so N64 byte k is b44[k ^ 3]; read as written, the gun left its recoil after 3 ticks
+    # instead of 12, and fired again a frame early (the demos lost their sync)
+    mark = "/* dc: b44 in N64 byte order */"
+    if mark in text:
+        return text
+    text, n = re.subn(r"weapon_stats->b44\[(\d)\]", lambda m: "weapon_stats->b44[%d]" % (int(m.group(1)) ^ 3), text)
+    if n == 0:
+        raise SystemExit(f"fixups: {path}: no b44 reads found")
+    return mark + "\n" + text
+
+
 @fix("src/game/bg.c")
 def bg_bytes(text, path):
     text = text.replace("(*((u8 *) gdl))", "(((u8 *) gdl)[0])")
@@ -439,6 +454,31 @@ def demo_pick(text, path):
     return sub_once(text, "replay_recorded_ramrom_at_address(ramrom_table[randomGetNext() % i].fdata);",
                     "{ extern s32 dc_demo_pick(s32); "
                     "replay_recorded_ramrom_at_address(ramrom_table[dc_demo_pick(i)].fdata); } /* dc */", path)
+
+
+@fix("src/game/ramromreplay.c")
+def demo_sync_log(text, path):
+    # A demo checks the random seed's low byte at every block and fades out on a mismatch:
+    # one log line says where (the port drew a different number of random numbers than the
+    # N64 during the block before)
+    text = sub_once(text, "    g_ramromPlayBackFlag = 1;\n",
+                    "    g_ramromPlayBackFlag = 1;\n"
+                    "    { extern s32 dc_demo_blocks; extern void dc_log(const char *, ...); dc_demo_blocks = 0; "
+                    "dc_log(\"demo: stage %d\\n\", (int) ptr_active_demofile->stagenum); } /* dc */\n", path)
+    old = """    if (ramrom_blkbuf_2->randseed != (u8)g_randomSeed)
+    {
+        ramromFadeToTitle();"""
+    new = """    if (ramrom_blkbuf_2->randseed != (u8)g_randomSeed)
+    {
+        { extern s32 dc_demo_blocks; extern void dc_log(const char *, ...); /* dc */
+          if (bondviewGetCameraMode() != CAMERAMODE_FADE_TO_TITLE)
+              dc_log("demo: out of sync at block %d (seed %02x, recorded %02x)\\n", (int) dc_demo_blocks,
+                     (unsigned int) (u8) g_randomSeed, (unsigned int) ramrom_blkbuf_2->randseed); }
+        ramromFadeToTitle();"""
+    text = sub_once(text, old, new, path)
+    return sub_once(text, "    temp_t2 = ramrom_blkbuf_2->count;\n",
+                    "    temp_t2 = ramrom_blkbuf_2->count;\n"
+                    "    { extern s32 dc_demo_blocks; dc_demo_blocks++; } /* dc */\n", path)
 
 
 @fix("src/game/ramromreplay.c")
