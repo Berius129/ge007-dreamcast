@@ -310,6 +310,18 @@ def propobj_bytes(text, path):
     return gfx_byte_reads(text, path, [r"\(\(u8 \*\) gdl\)\[(\d)\]"])
 
 
+@fix("src/game/propobj.c")
+def glass_door_distance(text, path):
+    # A windowed door's opaque distance: the game reads the word at 0xC4 (CullDist, soundType
+    # and fadeTime60 together) as one s32. On the N64 that is CullDist << 16 | soundType << 8 |
+    # fadeTime60 (600 for Facility's glass doors); read natively here it came out huge, so the
+    # glass was never opaque and its portal never closed (rooms seen through it, guards
+    # marked as seen: Facility's third demo lost a clone and its sync)
+    return sub_once(text, "*((s32 *) (((u8 *) pad36C) + 0xC4))",
+                    "((s32) (((u32) (u16) pad36C->CullDist << 16) | ((u32) (u8) pad36C->soundType << 8)"
+                    " | (u32) (u8) pad36C->fadeTime60)) /* dc: the N64's word */", path)
+
+
 @fix("src/game/lightfixture.c")
 def lightfixture_bytes(text, path):
     return gfx_byte_reads(text, path, [r"\(\(u8\*\)gfx\)\[(\d)\]"])

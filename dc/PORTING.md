@@ -522,13 +522,21 @@ Intro sequence and stability:
     stats table initialises (`0x04080300`): here the word is little-endian, so N64 byte k is
     `b44[k ^ 3]` (`recoil_bytes`). Read as written, the PP7 left its recoil after 3 ticks
     instead of 12 and fired again a frame early (Facility's second demo, block 36);
-    with it Frigate 1 and Train came into sync too: 11 of the 14 demos replay to the end;
+    with it Frigate 1 and Train came into sync too;
   - Dam 2 fades out at block 68 on the N64 as well (ares: the seed check fails there, df
     against a recorded cc, after an explosion's random draw): the port matches it call for
     call (600 random numbers compared), fade included. The recording does not replay to its
     end on the N64 either;
-  - still out of sync: Facility 3 (block 103), Runway 1 (365), Bunker 2 (618): on the N64
-    every block's seed matches there.
+  - Facility 3 (block 103; the first difference at block 97): a windowed door's opaque
+    distance is read as one s32 over `CullDist`, `soundType` and `fadeTime60` (offset 0xC4),
+    600 on the N64; read natively it was huge, so the glass never turned opaque and its
+    portal (71, rooms 55 and 56) stayed open. The port drew the rooms behind it, marked two
+    guards there as seen (`CHRFLAG_HAS_BEEN_ON_SCREEN`), and so never cloned them as the N64
+    did (`glass_door_distance` in `fixups.py`). Found by comparing, at block starts, the guard
+    table (`g_ChrSlots` 0x8002CC64, 476 bytes each), the drawn room list (0x8007FFA0, count
+    at 0x8004483C) and the portals (`g_BgPortals` pointer at 0x8007FF80, 8 bytes each);
+  - still out of sync: Runway 1 (365), Bunker 2 (618): on the N64 every block's seed
+    matches there.
   - N64 addresses used for the gun: `gunTickHandState` 0x7F064B28,
     `g_CurrentPlayer` at 0x8007A0B0 (hands at +2160, 936 bytes each, as here).
 - **The N64 reference: ares (nightly) and its GDB server.** `toolchain/ares-nightly/` (not in
