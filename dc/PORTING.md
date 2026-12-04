@@ -535,8 +535,15 @@ Intro sequence and stability:
     did (`glass_door_distance` in `fixups.py`). Found by comparing, at block starts, the guard
     table (`g_ChrSlots` 0x8002CC64, 476 bytes each), the drawn room list (0x8007FFA0, count
     at 0x8004483C) and the portals (`g_BgPortals` pointer at 0x8007FF80, 8 bytes each);
-  - still out of sync: Runway 1 (365), Bunker 2 (618): on the N64 every block's seed
-    matches there.
+  - Runway 1 (block 365; first difference at block 364, an explosion damaging one object
+    fewer): `vtxstore_allocate` took each pool's entry count as halfword 1 of an s32, the low
+    half on the N64 and the high half (0) here, so no request for a deformed object's
+    vertices ever found room, and an object already deformed was removed instead
+    (`RUNTIMEBITFLAG_REMOVE`, propobj.c) at block 362 (`vtxstore_counts` in `fixups.py`).
+    Found from the RNG callers (one fewer draw in the explosion's object loop), then the
+    objects' damage at block starts (`g_Props` 0x80069C38, 52 bytes each), then which
+    code freed the object;
+  - still out of sync: Bunker 2 (618): on the N64 every block's seed matches there.
   - N64 addresses used for the gun: `gunTickHandState` 0x7F064B28,
     `g_CurrentPlayer` at 0x8007A0B0 (hands at +2160, 936 bytes each, as here).
 - **The N64 reference: ares (nightly) and its GDB server.** `toolchain/ares-nightly/` (not in

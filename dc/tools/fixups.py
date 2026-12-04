@@ -310,6 +310,23 @@ def propobj_bytes(text, path):
     return gfx_byte_reads(text, path, [r"\(\(u8 \*\) gdl\)\[(\d)\]"])
 
 
+@fix("src/game/vtxstore.c")
+def vtxstore_counts(text, path):
+    # vtxstore_allocate takes a pool's entry count as halfword 1 of its s32: on the N64 the
+    # low half (the count); here the high half, 0. With no entries to search, every request
+    # for a deformed object's vertices failed, and an object already deformed was removed
+    # (propobj.c sets RUNTIMEBITFLAG_REMOVE when the store has no room). Runway's first demo
+    # lost an object to that at block 362, one explosion damaged an object fewer, and the
+    # demo fell out of sync at block 365
+    mark = "/* dc: the counts' low halves */"
+    if mark in text:
+        return text
+    text, n = re.subn(r"\(\(s16 \*\)&(dword_CODE_bss_8007A0D[4C])\)\[1\]", r"((s16) \1)", text)
+    if n != 2:
+        raise SystemExit(f"fixups: {path}: {n} pool count reads (2 expected)")
+    return mark + "\n" + text
+
+
 @fix("src/game/propobj.c")
 def glass_door_distance(text, path):
     # A windowed door's opaque distance: the game reads the word at 0xC4 (CullDist, soundType
