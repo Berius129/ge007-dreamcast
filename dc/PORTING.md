@@ -523,7 +523,12 @@ Intro sequence and stability:
     `b44[k ^ 3]` (`recoil_bytes`). Read as written, the PP7 left its recoil after 3 ticks
     instead of 12 and fired again a frame early (Facility's second demo, block 36);
     with it Frigate 1 and Train came into sync too: 11 of the 14 demos replay to the end;
-  - still out of sync: Dam 2 (block 68), Facility 3 (103), Runway 1 (365), Bunker 2 (618).
+  - Dam 2 fades out at block 68 on the N64 as well (ares: the seed check fails there, df
+    against a recorded cc, after an explosion's random draw): the port matches it call for
+    call (600 random numbers compared), fade included. The recording does not replay to its
+    end on the N64 either;
+  - still out of sync: Facility 3 (block 103), Runway 1 (365), Bunker 2 (618): on the N64
+    every block's seed matches there.
   - N64 addresses used for the gun: `gunTickHandState` 0x7F064B28,
     `g_CurrentPlayer` at 0x8007A0B0 (hands at +2160, 936 bytes each, as here).
 - **The N64 reference: ares (nightly) and its GDB server.** `toolchain/ares-nightly/` (not in
