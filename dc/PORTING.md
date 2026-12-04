@@ -494,6 +494,10 @@ Intro sequence and stability:
   The RDP interpolates colour linearly on the screen, the PowerVR with perspective from the
   same 1/w as the texture: over a sky whose W falls twentyfold to the horizon the top corner's
   colour covered nearly all of it, so each piece is cut into an 8x8 grid of triangles.
+- **Decals:** polygons in the decal Z mode (`ZMODE_DEC`: the arrows painted on the dam's road,
+  the monitors' screens on their cases) lie on the surface they mark. The RDP lets them through
+  at equal depth; here they are drawn with 1/w scaled by 1.0005 and an equal-or-nearer test, or
+  the two fought over each pixel (flickering arrows, monitors showing their grey case).
 - **The depth buffer's clear:** the game sets the colour image to the depth buffer as a
   physical address (`0x0C...`) where the depth image is virtual: compared as written, the clear
   (`0xFFFC`) became a white background (the white sky behind the level, white frames between

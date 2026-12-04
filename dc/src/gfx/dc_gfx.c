@@ -75,6 +75,11 @@
 #define RM_Z_CMP 0x0010
 #define RM_Z_UPD 0x0020
 #define RM_ZMODE_XLU 0x0800
+#define RM_ZMODE_MASK 0x0C00
+#define RM_ZMODE_DEC 0x0C00
+/* Decals (the decal Z mode) lie on the surface they mark: drawn this much nearer (1/w scaled)
+   and passing at equal depth, or the two fight over each pixel (the floor arrows flickered) */
+#define DECAL_BIAS 1.0005f
 #define RM_CVG_X_ALPHA 0x1000
 #define RM_FORCE_BL 0x4000
 #define CYC_COPY 2
@@ -701,6 +706,7 @@ static void draw_poly(const Vert *const *v, int n) {
     HdrKey hk;
     float fs = 1.0f, ft = 1.0f, os = 0.0f, ot = 0.0f, iw2 = 0.0f, ih2 = 0.0f;
     u32 base[CLIP_MAX], offset[CLIP_MAX];
+    const int decal = (sOtherL & RM_ZMODE_MASK) == RM_ZMODE_DEC;
     int k, list;
 
     if (sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) {
@@ -720,7 +726,9 @@ static void draw_poly(const Vert *const *v, int n) {
     sTris++;
     list = pick_list();
     memset(&hk, 0, sizeof(hk));
-    hk.depthcmp = (sGeoMode & GEO_ZBUFFER) && (sOtherL & RM_Z_CMP) ? PVR_DEPTHCMP_GREATER : PVR_DEPTHCMP_ALWAYS;
+    hk.depthcmp = (sGeoMode & GEO_ZBUFFER) && (sOtherL & RM_Z_CMP)
+                      ? (decal ? PVR_DEPTHCMP_GEQUAL : PVR_DEPTHCMP_GREATER)
+                      : PVR_DEPTHCMP_ALWAYS;
     hk.zwrite = list != L_TR && (sOtherL & RM_Z_UPD);
     hk.bsrc = (u8) sBlendSrc;
     hk.bdst = (u8) sBlendDst;
@@ -755,7 +763,7 @@ static void draw_poly(const Vert *const *v, int n) {
         pv.flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         pv.x = (p->x * iw * sVpScale[0] + sVpTrans[0]) * SCALE;
         pv.y = (-p->y * iw * sVpScale[1] + sVpTrans[1]) * SCALE;
-        pv.z = iw;
+        pv.z = decal ? iw * DECAL_BIAS : iw;
         pv.u = tile != NULL ? (p->s * fs - os) * iw2 : 0.0f;
         pv.v = tile != NULL ? (p->t * ft - ot) * ih2 : 0.0f;
         pv.argb = base[k];
