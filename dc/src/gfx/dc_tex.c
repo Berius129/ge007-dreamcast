@@ -266,11 +266,13 @@ static u16 texel(const DcTexKey *k, int x, int y) {
 
             return to_4444(v >> 8, v >> 8, v >> 8, v & 0xFF);
         }
+        case (0 << 2) | 0: /* RGBA4 and RGBA8, which the RDP has no texel for: it reads them as I4 */
         case (4 << 2) | 0: { /* I4 */
             const u32 i = ((element(k, off, 1) >> ((x & 1) ? 0 : 4)) & 15) * 17;
 
             return to_4444(i, i, i, i);
         }
+        case (0 << 2) | 1: /* and I8 (the shadow under Bond in the intro: texSelect does not find its texture in the pool it looks in, and takes the image entry's format, RGBA8) */
         case (4 << 2) | 1: { /* I8 */
             const u32 i = element(k, off, 1);
 

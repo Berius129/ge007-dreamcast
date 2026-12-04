@@ -510,6 +510,11 @@ Intro sequence and stability:
   (punch-through) came out over the gun. What is drawn without the depth test after a
   depth-tested triangle of the frame (an overlay) writes the nearest depth in the opaque list;
   what comes before the world (the sky, backgrounds) still writes none.
+- **RGBA4 and RGBA8 textures:** the RDP has no such texel formats and reads them as I4 and
+  I8. The shadow under Bond in the gun barrel intro is one: `texSelect` looks for its texture
+  in the global pool, the intro loaded it into its own, and the image entry's format (RGBA,
+  8 bits) is used. Decoded as an unknown format (opaque white) it was a light quad at his feet,
+  drawn translucent over the soles (the shoes flickered as he walked).
 - **The depth buffer's clear:** the game sets the colour image to the depth buffer as a
   physical address (`0x0C...`) where the depth image is virtual: compared as written, the clear
   (`0xFFFC`) became a white background (the white sky behind the level, white frames between
