@@ -25,7 +25,7 @@ INC="-I $ROOT/dc/include -I . -I include -I include/PR -I src -I src/game -I src
 PPFLAGS="-E -Xcpluscomm -woff 609,649,709,712,807,838,763"
 # IDO-era code indexes past fixed arrays, dereferences what GCC can prove null, overflows
 # signed ints: GCC's optimizations that assume none of that (and turn it into traps) are off
-FLAGS="-ml -m4-single -O1 -std=gnu89 -funsigned-char -fpermissive -fms-extensions -fno-strict-aliasing -w"
+FLAGS="-ml -m4-single ${DC_GAME_OPT:--O1} -std=gnu89 -funsigned-char -fpermissive -fms-extensions -fno-strict-aliasing -w"
 FLAGS="$FLAGS -fwrapv -fno-aggressive-loop-optimizations -fno-isolate-erroneous-paths-dereference"
 FLAGS="$FLAGS -fno-delete-null-pointer-checks"
 # Floating point as IDO compiled it for the R4300: each multiply and add rounded on its own

@@ -52,7 +52,8 @@ static void *vi_thread(void *param) {
             u32 v;
             int at;
 
-            if (!reported && (at = dc_arena_guard_check(&v)) >= 0) {
+            /* once a second: the scan of the guard's 64 KB costs ~3% of the CPU at every retrace */
+            if (!reported && count % 60 == 0 && (at = dc_arena_guard_check(&v)) >= 0) {
                 reported = 1;
                 dc_log("arena guard: word %d overwritten with %08x at retrace %u\n", at, (unsigned int) v,
                        (unsigned int) count);

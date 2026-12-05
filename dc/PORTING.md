@@ -671,6 +671,37 @@ gun barrel 15-25 ms; the game's own frame ~15-18 ms.
 - **Result** (demo 0): menus and the intro 50-58 fps, Dam's gameplay 50-56, its flyover
   18 fps at its heaviest (display list 35 ms for ~2,000 triangles).
 
+**Sampling profiler.** Built with `DC_CFLAGS=-DDC_PROF=1`, `dc/src/dc_prof.c` samples the
+program counter 2000 times a second (timer unit 1) and every 240 frames logs the busiest
+16-byte buckets; `dc/tools/prof_report.py build/dc/ge007.elf <flycast.log> [report]` sums
+them by function (keep a copy of the ELF the disc was built from). Lines:
+`toolchain/dc/sh-elf/bin/sh-elf-addr2line -f -i -e <elf> 0x<bucket>`. The game's idle
+thread (`idleproc`, labelled `piStatusRegReset`: it has no symbol of its own) is the time
+left over. `DC_GAME_OPT=-O2` builds the game's code at -O2 (default -O1): no measurable gain.
+What it found, and what was done:
+
+- **The arena guard** (`dc_arena_guard_check`, 64 KB scanned at every retrace) took ~3% of
+  the CPU: now once a second.
+- **Submission** called `pvr_prim` for each 32-byte block (6 ms a frame on the flyover):
+  each list now goes in one store-queue copy (0.5 ms).
+- **`emit`** copied each block with libc's `memcpy`: eight word copies now, through a
+  `may_alias` type. Plain `u32` reads of a vertex just written as floats may be moved ahead
+  of the writes (strict aliasing), and the PowerVR then gets garbage: the screen stayed
+  empty.
+- **Vertices** are transformed by the SH4's matrix unit (`mat_load` once per vertex command,
+  `ftrv` per vertex).
+- **The combiner's evaluation** (which inputs it reads) was redone after every
+  `SETCOMBINE`: now only when the combine words differ. Its compilation and the colour
+  state's hash compare their state only after a write to it (`sStateGen`).
+- **Fogged colours:** the shade alpha holds the fog's factor, different at nearly every
+  vertex, so the colour memo missed. Unless the combiner reads the shade's alpha, the memo
+  holds the combiner's output for the shade's RGB and the fog is mixed in after it. The
+  sky's raw RDP triangles use the memo too.
+- **Culling** takes the winding's sign from det(x y w) times w0 w1 w2, without the six
+  divisions to the screen; outcodes are written out instead of a switch per plane.
+- **Result** (demo 0): gameplay and menus ~17 ms a frame (58-60 fps; 20-24 ms before), the
+  opening flyover 25-50 ms (45-63 ms before), its display list 28-32 ms at the heaviest.
+
 ### Screenshots
 
 `dc/tools/shots/run_and_shoot.sh <seconds> <dir> <second>...` runs the disc in Flycast and

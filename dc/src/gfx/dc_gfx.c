@@ -28,6 +28,7 @@
 #include <malloc.h>
 #include <arch/timer.h>
 #include <kos/timer.h>
+#include <dc/matrix.h>
 /* The display list's time by part (ns, summed between two reports; DC_PERF_DETAIL) */
 static uint64_t pfVtx, pfCol, pfTex, pfEmit, pfTri, pfTriN, pfHdr, pfRdp, pfRdpN, pfRect, pfRectN;
 #ifndef DC_PERF_DETAIL
@@ -148,11 +149,15 @@ static u32 sSegments[16];
 static float sProj[4][4];
 static float sModel[MTX_DEPTH][4][4];
 static int sModelTop;
-static float sMvp[4][4];
+static float sMvp[4][4] __attribute__((aligned(8))); /* mat_load's fmov.d */
 static int sMvpDirty;
 static Vert sVerts[32];
 static float sVpScale[3], sVpTrans[3];
 static u32 sGeoMode, sPrim = 0xFFFFFFFF, sEnv = 0xFFFFFFFF, sFillColor, sCimg, sZimg;
+/* Bumped at every write to what the colours depend on (geometry and other modes, combiner,
+   primitive, environment and fog colours): combine_compile and vertex_colors_state compare
+   that state only after one */
+static u32 sStateGen = 1;
 /* Fog: the RSP's factor and offset (G_MW_FOG) and the RDP's fog colour (RGBA) */
 static float sFogMul, sFogOff;
 /* The RDP's scissor, in N64 pixels: what is drawn outside it is clipped away */
@@ -171,7 +176,7 @@ static float sLookX[3] = { 1, 0, 0 }, sLookY[3] = { 0, 1, 0 };
 static int sCombUsesTex = 1, sCombSrc = SRC_SHADE;
 static u32 sCombW0, sCombW1; /* the last G_SETCOMBINE */
 static int sCombShade = 1, sCombPrim, sCombEnv;
-static u32 sCombKey = 0xFFFFFFFF; /* what the evaluation was made for */
+static u32 sCombKeyW0, sCombKeyW1, sCombKeyTwo = 0xFFFFFFFF; /* what the evaluation was made for */
 static u32 sTris, sTrisDropped, sTrisCulled, sTrisClipped;
 /* Set once a depth-tested triangle is drawn this frame: what is drawn without the depth test
    after it is an overlay (the first-person gun, the HUD), drawn over what the RDP had drawn so
@@ -213,7 +218,14 @@ static int sLastKeyValid[L_COUNT];
 
 static void emit(int list, const void *blk) {
     if (sBlockCount[list] < sListCaps[list]) {
-        memcpy(&sBlocks[list][sBlockCount[list]++], blk, 32);
+        /* may_alias: blk is a vertex or header just written field by field (floats), which
+           plain u32 reads could be moved ahead of */
+        typedef u32 __attribute__((may_alias)) Word;
+        Word *d = (Word *) &sBlocks[list][sBlockCount[list]++];
+        const Word *s = (const Word *) blk;
+
+        d[0] = s[0], d[1] = s[1], d[2] = s[2], d[3] = s[3];
+        d[4] = s[4], d[5] = s[5], d[6] = s[6], d[7] = s[7];
     }
 }
 
@@ -305,17 +317,17 @@ static int pick_list(void) {
    multiplies by the shade colour) */
 static void combiner_eval(void) {
     const int two = ((sOtherH >> 20) & 3) == 1;
-    const u32 key = sCombW0 ^ (sCombW1 * 3) ^ (u32) two;
-    const u32 in[8] = {
-        (sCombW0 >> 20) & 15, (sCombW1 >> 28) & 15, (sCombW0 >> 15) & 31, (sCombW1 >> 15) & 7, /* cycle 1 */
-        (sCombW0 >> 5) & 15, (sCombW1 >> 24) & 15, sCombW0 & 31, (sCombW1 >> 6) & 7,            /* cycle 2 */
-    };
+    u32 in[8];
     int k, n = two ? 8 : 4;
 
-    if (key == sCombKey) {
+    if (sCombW0 == sCombKeyW0 && sCombW1 == sCombKeyW1 && (u32) two == sCombKeyTwo) {
         return;
     }
-    sCombKey = key;
+    sCombKeyW0 = sCombW0, sCombKeyW1 = sCombW1, sCombKeyTwo = (u32) two;
+    in[0] = (sCombW0 >> 20) & 15, in[1] = (sCombW1 >> 28) & 15, in[2] = (sCombW0 >> 15) & 31; /* cycle 1 */
+    in[3] = (sCombW1 >> 15) & 7;
+    in[4] = (sCombW0 >> 5) & 15, in[5] = (sCombW1 >> 24) & 15, in[6] = sCombW0 & 31; /* cycle 2 */
+    in[7] = (sCombW1 >> 6) & 7;
     sCombUsesTex = 0;
     sCombShade = sCombPrim = sCombEnv = 0;
     for (k = 0; k < n; k++) {
@@ -353,6 +365,7 @@ enum { CS_COMB, CS_TEXEL, CS_PRIM, CS_SHADE, CS_ENV, CS_ONE, CS_ZERO, CS_COMB_A,
 static u32 sCombState[6];
 static u8 sCombRgb[2][4], sCombAlpha[2][4];
 static int sCombTwo, sCombWhite, sCombCompiled;
+static int sCombShadeA; /* an input used is the shade's alpha */
 static float sCombPrimF[4], sCombEnvF[4];
 
 static u8 rgb_slot(int pos, u32 code) {
@@ -391,7 +404,16 @@ static u8 alpha_slot(int pos, u32 code) {
     }
 }
 
+static void combine_compile2(void);
 static void combine_compile(void) {
+    static u32 gen;
+
+    if (gen != sStateGen) {
+        gen = sStateGen;
+        combine_compile2();
+    }
+}
+static void combine_compile2(void) {
     const u32 st[6] = { sCombW0, sCombW1, sOtherH & (3u << 20), sPrim, sEnv, sGeoMode & (GEO_SHADE | GEO_LIGHTING) };
     const u32 w0 = sCombW0, w1 = sCombW1;
     const u32 rgb[2][4] = {
@@ -419,6 +441,13 @@ static void combine_compile(void) {
     sCombTwo = ((sOtherH >> 20) & 3) == 1;
     /* without shading the RDP's shade is white */
     sCombWhite = !(sGeoMode & GEO_SHADE) && !(sGeoMode & GEO_LIGHTING);
+    sCombShadeA = 0;
+    for (cyc = 0; cyc < (sCombTwo ? 2 : 1); cyc++) {
+        for (pos = 0; pos < 4; pos++) {
+            sCombShadeA |= sCombRgb[cyc][pos] == CS_SHADE_A || sCombAlpha[cyc][pos] == CS_SHADE_A;
+        }
+    }
+    sCombShadeA &= !sCombWhite;
     unpack(sPrim, sCombPrimF);
     unpack(sEnv, sCombEnvF);
 }
@@ -484,9 +513,20 @@ static struct {
 static u32 sColorState[7], sColorStateHash;
 
 static void vertex_colors2(u32 shade_argb, int textured, int fog, u32 *base, u32 *offset);
+static void vertex_colors_fog(u32 one, u32 zero, int textured, float f, u32 *base, u32 *offset);
 
 /* Called before a polygon's vertex_colors: the state's hash, again if the state changed */
+static void vertex_colors_state2(void);
 static void vertex_colors_state(void) {
+    static u32 gen;
+
+    combine_compile(); /* sCombShadeA, for vertex_colors */
+    if (gen != sStateGen) {
+        gen = sStateGen;
+        vertex_colors_state2();
+    }
+}
+static void vertex_colors_state2(void) {
     const u32 st[7] = { sCombW0, sCombW1, sOtherH & (3u << 20), sPrim, sEnv, sFogColor,
                         sGeoMode & (GEO_SHADE | GEO_LIGHTING) };
 
@@ -504,12 +544,32 @@ static void vertex_colors_state(void) {
 
 static void vertex_colors(u32 shade_argb, int textured, int fog, u32 *base, u32 *offset) {
     const u32 state = sColorStateHash ^ ((u32) (textured != 0) << 1) ^ ((u32) (fog != 0) << 2);
-    u32 h = shade_argb * 2654435761u ^ state * 40503u;
+    /* Fogged, the shade alpha is the fog's factor, different at nearly every vertex: unless
+       the combiner reads it, the entry is the combiner's output for the shade's RGB (base:
+       texels at 1, offset: at 0), and the fog is mixed in after */
+    const int split = fog && !sCombShadeA;
+    const u32 shade = split ? shade_argb & 0x00FFFFFF : shade_argb;
+    u32 h = shade * 2654435761u ^ state * 40503u;
 
     h = (h ^ (h >> 16)) & (COLOR_MEMO - 1);
-    if (sColorMemo[h].state == state && sColorMemo[h].shade == shade_argb) {
+    if (sColorMemo[h].state == state && sColorMemo[h].shade == shade) {
+        if (split) {
+            vertex_colors_fog(sColorMemo[h].base, sColorMemo[h].offset, textured, (shade_argb >> 24) / 255.0f,
+                              base, offset);
+            return;
+        }
         *base = sColorMemo[h].base;
         *offset = sColorMemo[h].offset;
+        return;
+    }
+    if (split) {
+        const u32 one = combine(shade, 1.0f), zero = textured ? combine(shade, 0.0f) : 0;
+
+        sColorMemo[h].shade = shade;
+        sColorMemo[h].state = state;
+        sColorMemo[h].base = one;
+        sColorMemo[h].offset = zero;
+        vertex_colors_fog(one, zero, textured, (shade_argb >> 24) / 255.0f, base, offset);
         return;
     }
     vertex_colors2(shade_argb, textured, fog, base, offset);
@@ -522,7 +582,13 @@ static void vertex_colors(u32 shade_argb, int textured, int fog, u32 *base, u32 
 static void vertex_colors2(u32 shade_argb, int textured, int fog, u32 *base, u32 *offset) {
     const u32 one = combine(shade_argb, 1.0f);
     const u32 zero = textured ? combine(shade_argb, 0.0f) : 0;
-    const float f = fog ? (shade_argb >> 24) / 255.0f : 0.0f;
+
+    vertex_colors_fog(one, zero, textured, fog ? (shade_argb >> 24) / 255.0f : 0.0f, base, offset);
+}
+
+/* The combiner's outputs with the texels at 1 and 0 as the PowerVR's colours, the fog's colour
+   mixed in by f */
+static void vertex_colors_fog(u32 one, u32 zero, int textured, float f, u32 *base, u32 *offset) {
     u32 b = one & 0xFF000000, o = 0;
     int sh;
 
@@ -623,15 +689,16 @@ static void load_vertices2(const u32 *w0w1) {
         mtx_mul(sMvp, sModel[sModelTop], sProj);
         sMvpDirty = 0;
     }
+    /* The SH4's matrix unit: sMvp in XMTRX (loaded at every call: nothing else may keep it), each
+       vertex by ftrv, the same row-vector product as written out */
+    mat_load((const matrix_t *) sMvp);
     for (i = 0; i < n && v0 + i < 16; i++) {
         const Vtx_t *v = &src[i];
         Vert *o = &sVerts[v0 + i];
-        const float x = v->ob[0], y = v->ob[1], z = v->ob[2];
+        float x = v->ob[0], y = v->ob[1], z = v->ob[2], w = 1.0f;
 
-        o->x = x * sMvp[0][0] + y * sMvp[1][0] + z * sMvp[2][0] + sMvp[3][0];
-        o->y = x * sMvp[0][1] + y * sMvp[1][1] + z * sMvp[2][1] + sMvp[3][1];
-        o->z = x * sMvp[0][2] + y * sMvp[1][2] + z * sMvp[2][2] + sMvp[3][2];
-        o->w = x * sMvp[0][3] + y * sMvp[1][3] + z * sMvp[2][3] + sMvp[3][3];
+        mat_trans_nodiv(x, y, z, w);
+        o->x = x, o->y = y, o->z = z, o->w = w;
         o->clip_gen = 0; /* its outcode: when a triangle first needs it */
         o->s = v->tc[0] * (1.0f / 32.0f) * sTexScaleS;
         o->t = v->tc[1] * (1.0f / 32.0f) * sTexScaleT;
@@ -885,14 +952,13 @@ static void draw_poly(const Vert *const *v, int n) {
     int k, list;
 
     if (sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) {
-        /* Face culling as the RSP does it, on the screen-space winding */
-        float sx[3], sy[3], area;
+        /* Face culling as the RSP does it, on the screen-space winding. The screen area of
+           (x/w * a, y/w * b) is a * b * det(x y w) / (w0 w1 w2): its sign, without divisions */
+        const Vert *p0 = v[0], *p1 = v[1], *p2 = v[2];
+        const float det = p0->x * (p1->y * p2->w - p2->y * p1->w) - p0->y * (p1->x * p2->w - p2->x * p1->w) +
+                          p0->w * (p1->x * p2->y - p2->x * p1->y);
+        const float area = -sVpScale[0] * sVpScale[1] * det * (p0->w * p1->w * p2->w);
 
-        for (k = 0; k < 3; k++) {
-            sx[k] = v[k]->x / v[k]->w * sVpScale[0];
-            sy[k] = -v[k]->y / v[k]->w * sVpScale[1];
-        }
-        area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
         if (DC_CULL_SIGN * area > 0.0f ? (sGeoMode & GEO_CULL_FRONT) : (sGeoMode & GEO_CULL_BACK)) {
             sTrisCulled++;
             return;
@@ -992,11 +1058,15 @@ static void triangle2(int a, int b, int c) {
         Vert *p = &sVerts[(k == 0 ? a : k == 1 ? b : c) & 15];
 
         if (p->clip_gen != sClipGen) {
-            u32 code = 0;
+            u32 code;
 
-            for (plane = 0; plane < CLIP_PLANES; plane++) {
-                code |= (u32) (plane_dist(p, plane) < 0.0f) << plane;
-            }
+            /* plane_dist's planes, written out */
+            const float sx = p->x * sVpScale[0], sy = p->y * sVpScale[1];
+
+            code = (u32) (p->z + p->w < 0.0f) | (u32) (sx + (sVpTrans[0] - sScX0) * p->w < 0.0f) << 1 |
+                   (u32) ((sScX1 - sVpTrans[0]) * p->w - sx < 0.0f) << 2 |
+                   (u32) ((sVpTrans[1] - sScY0) * p->w - sy < 0.0f) << 3 |
+                   (u32) (sy + (sScY1 - sVpTrans[1]) * p->w < 0.0f) << 4;
             p->clip = code;
             p->clip_gen = sClipGen;
         }
@@ -1353,6 +1423,8 @@ static void rdp_triangle2(void) {
     hk.spec = 1;
     emit_header(list, &hk);
     sGeoMode |= GEO_SHADE; /* the shade is the command's own */
+    sStateGen++;
+    vertex_colors_state();
     for (k = 1; k < 4; k++) {
         /* A fan from H's top; each piece that is not flat, as a grid */
         const float x[3] = { px5[0], px5[k], px5[k + 1] }, y[3] = { py5[0], py5[k], py5[k + 1] };
@@ -1378,7 +1450,7 @@ static void rdp_triangle2(void) {
                 pvr_vertex_t *pv = &gv[j][i];
                 u32 base, offset;
 
-                vertex_colors2(shade, textured, fog, &base, &offset);
+                vertex_colors(shade, textured, fog, &base, &offset);
                 pv->x = px * SCALE;
                 pv->y = py * SCALE;
                 pv->z = (r.cmd & 2) ? w * (1.0f / 32768.0f) * 1e-4f : Z_2D;
@@ -1408,6 +1480,7 @@ static void rdp_triangle2(void) {
     }
     }
     sGeoMode = geo;
+    sStateGen++;
     sTris++;
 }
 
@@ -1564,9 +1637,11 @@ static void walk(const u32 *dl) {
             }
             case F3D_SETGEOMETRYMODE:
                 sGeoMode |= w1;
+                sStateGen++;
                 break;
             case F3D_CLEARGEOMETRYMODE:
                 sGeoMode &= ~w1;
+                sStateGen++;
                 break;
             case F3D_TEXTURE:
                 sTexOn = (w0 & 0xFF) != 0;
@@ -1652,6 +1727,7 @@ static void walk(const u32 *dl) {
                 u32 *mode = (w0 >> 24) == F3D_SETOTHERMODE_L ? &sOtherL : &sOtherH;
 
                 *mode = (*mode & ~mask) | (w1 & mask);
+                sStateGen++;
                 break;
             }
             case RDP_TEXRECT: {
@@ -1700,17 +1776,20 @@ static void walk(const u32 *dl) {
                 break;
             case RDP_SETENVCOLOR:
                 sEnv = w1;
+                sStateGen++;
                 break;
             case RDP_SETFOGCOLOR:
                 sFogColor = w1;
+                sStateGen++;
                 break;
             case RDP_SETCOMBINE:
                 sCombW0 = w0;
                 sCombW1 = w1;
-                sCombKey = 0xFFFFFFFF;
+                sStateGen++;
                 break;
             case RDP_SETPRIMCOLOR:
                 sPrim = w1;
+                sStateGen++;
                 break;
             case RDP_SETFILLCOLOR:
                 sFillColor = w1;
@@ -1769,7 +1848,7 @@ void dc_gfx_run_task(OSTask *task) {
     const uint64_t t0 = timer_us_gettime64();
     uint64_t t1, t2, t3;
     const u32 *dl = resolve((u32) task->t.data_ptr);
-    int l, i;
+    int l;
 
     if (!sInited) {
         /* The three polygon lists the renderer uses (no modifier volumes) */
@@ -1801,6 +1880,7 @@ void dc_gfx_run_task(OSTask *task) {
     sModelTop = 0;
     sMvpDirty = 1;
     sGeoMode = 0;
+    sStateGen++;
     sVpScale[0] = 160.0f, sVpScale[1] = 120.0f, sVpScale[2] = 511.0f;
     sVpTrans[0] = 160.0f, sVpTrans[1] = 120.0f, sVpTrans[2] = 511.0f;
     sTris = sTrisDropped = sTrisCulled = sTrisClipped = 0;
@@ -1809,7 +1889,7 @@ void dc_gfx_run_task(OSTask *task) {
     sTexOn = 0;
     sTexMisses = 0;
     memset(sTlutSrc, 0, sizeof(sTlutSrc));
-    sCombKey = 0xFFFFFFFF;
+    sCombKeyTwo = 0xFFFFFFFF;
     for (l = 0; l < L_COUNT; l++) {
         sBlockCount[l] = 0;
         sLastKeyValid[l] = 0;
@@ -1830,8 +1910,8 @@ void dc_gfx_run_task(OSTask *task) {
     pvr_scene_begin();
     for (l = 0; l < L_COUNT; l++) {
         pvr_list_begin(sListIds[l]);
-        for (i = 0; i < sBlockCount[l]; i++) {
-            pvr_prim(&sBlocks[l][i], 32);
+        if (sBlockCount[l] != 0) {
+            pvr_prim(sBlocks[l], sBlockCount[l] * 32); /* the whole list in one store-queue copy */
         }
         pvr_list_finish();
     }
@@ -1845,6 +1925,11 @@ void dc_gfx_run_task(OSTask *task) {
         nTimed++;
     }
     tPrev = t0;
+    {
+        extern void dc_prof_frame(void); /* dc/src/dc_prof.c: nothing unless DC_PROF */
+
+        dc_prof_frame();
+    }
 
     frame++;
     if (frame % 120 == 0 && nTimed != 0) {
