@@ -306,6 +306,23 @@ def gun_renderdata(text, path):
         " /* dc: the template's two halves */", path)
 
 
+@fix("src/game/gunfire.c")
+def ammo_icons(text, path):
+    # The ammo types' HUD icons (gun.c's ammo_related[].IconImage) are written as segment 2
+    # addresses (0x02000C84...: offsets in the global image table), which the game adds the
+    # table's copy to. Here the table is compiled in its own section, laid out as on the N64
+    # (the same offsets), and globalbank_rdram_offset is 0 (image_bank): the icons read from
+    # 0x02000C84 itself, and the bullet between the two ammo counts was never drawn
+    mark = "/* dc: segment 2 in the compiled table */"
+    if mark in text:
+        return text
+    text, n = re.subn(r"(\w+) \+= globalbank_rdram_offset;",
+                      r"\1 += (u32) __start_dc_globalimages - 0x02000000; " + mark, text)
+    if n != 3:
+        raise SystemExit(f"fixups: {path}: expected 3 icon offsets, found {n}")
+    return "extern unsigned char __start_dc_globalimages[]; " + mark + "\n" + text
+
+
 @fix("src/game/bg.c")
 def bg_bytes(text, path):
     text = text.replace("(*((u8 *) gdl))", "(((u8 *) gdl)[0])")

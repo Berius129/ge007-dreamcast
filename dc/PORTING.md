@@ -445,6 +445,12 @@ Intro sequence and stability:
 - **Dynamic textures:** textures outside the program's data, model files and the texture
   pool (e.g. the blood animation, decoded each frame into dynamic memory at the same
   addresses) are checked by content once a frame and converted again when they change.
+- **The ammo icon:** `ammo_related[].IconImage` (`gun.c`) holds segment 2 addresses
+  (`0x02000C84`: the 9mm icon's offset in the global image table), which the HUD adds the
+  table's copy to. With the table used in place (`globalbank_rdram_offset = 0`) it read from
+  `0x02000C84` itself and the bullet between the two ammo counts never showed. The compiled
+  section has the N64's layout (the same offsets: checked against the ROM's segment), so a
+  fixup adds its start instead (`gunfire.c`, the hands' counts and the watch's).
 - **The stop after the cast credits (~64 s):** at the next level start `texReset` ran again
   on the global image table (`assets/oddtextures.c`), compiled in C and used in place. On
   the N64 it is copied fresh from ROM each time; here the previous loads had already
