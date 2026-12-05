@@ -26,6 +26,14 @@
 #include "dc_tex.h"
 #include <math.h>
 #include <malloc.h>
+#include <arch/timer.h>
+#include <kos/timer.h>
+/* The display list's time by part (ns, summed between two reports; DC_PERF_DETAIL) */
+static uint64_t pfVtx, pfCol, pfTex, pfEmit, pfTri, pfTriN, pfHdr, pfRdp, pfRdpN, pfRect, pfRectN;
+#ifndef DC_PERF_DETAIL
+#define DC_PERF_DETAIL 0 /* 1: the display list's time by part (the timers cost time too) */
+#endif
+#define PF_T() (DC_PERF_DETAIL ? timer_ns_gettime64() : 0)
 
 /* Fast3D opcodes */
 #define F3D_MTX 0x01
@@ -112,6 +120,8 @@ typedef struct {
     float x, y, z, w; /* clip space */
     float s, t;       /* texels, scaled by G_TEXTURE (before the tile's shift and origin) */
     u32 argb;
+    u32 clip_gen;     /* outcode: bit p set if outside clip plane p, for the clip state sClipGen */
+    u32 clip;
 } Vert;
 
 typedef struct {
@@ -147,6 +157,7 @@ static u32 sGeoMode, sPrim = 0xFFFFFFFF, sEnv = 0xFFFFFFFF, sFillColor, sCimg, s
 static float sFogMul, sFogOff;
 /* The RDP's scissor, in N64 pixels: what is drawn outside it is clipped away */
 static float sScX0, sScY0, sScX1 = 320.0f, sScY1 = 240.0f;
+static u32 sClipGen = 1; /* bumped when the clip planes move (scissor, viewport) */
 static u32 sFogColor;
 
 /* Lights (F3D): directional ones, then the ambient as light number sNumLights */
@@ -327,52 +338,61 @@ static void combiner_eval(void) {
    GoldenEye fades with the environment colour (black, the opacity in its alpha): only the
    real formula keeps that from blackening what it fades. */
 static void unpack(u32 rgba, float c[4]) {
-    c[0] = (rgba >> 24) / 255.0f, c[1] = ((rgba >> 16) & 0xFF) / 255.0f;
-    c[2] = ((rgba >> 8) & 0xFF) / 255.0f, c[3] = (rgba & 0xFF) / 255.0f;
+    const float k = 1.0f / 255.0f;
+
+    c[0] = (float) (rgba >> 24) * k, c[1] = (float) ((rgba >> 16) & 0xFF) * k;
+    c[2] = (float) ((rgba >> 8) & 0xFF) * k, c[3] = (float) (rgba & 0xFF) * k;
 }
 
-/* An RGB input (code per position: 0 a, 1 b, 2 c, 3 d) as a value for channel ch */
-static float rgb_input(int pos, u32 code, int ch, const float *comb, const float *shade, const float *prim,
-                       const float *env, float texel) {
+/* The combiner compiled for the state it was compiled in (sCombState): each cycle's a, b, c,
+   d for RGB and alpha as slots of a channel's inputs (CS_*), the constant colours unpacked.
+   An RGB input's code depends on its position (c has more), as does alpha's; texels count as
+   `texel` in RGB and as 1 in alpha */
+enum { CS_COMB, CS_TEXEL, CS_PRIM, CS_SHADE, CS_ENV, CS_ONE, CS_ZERO, CS_COMB_A, CS_PRIM_A, CS_SHADE_A,
+       CS_ENV_A, CS_HALF, CS_COUNT };
+static u32 sCombState[6];
+static u8 sCombRgb[2][4], sCombAlpha[2][4];
+static int sCombTwo, sCombWhite, sCombCompiled;
+static float sCombPrimF[4], sCombEnvF[4];
+
+static u8 rgb_slot(int pos, u32 code) {
     switch (code) {
-        case 0: return comb[ch];
-        case 1: case 2: return texel; /* TEXEL0, TEXEL1 */
-        case 3: return prim[ch];
-        case 4: return shade[ch];
-        case 5: return env[ch];
-        case 6: return pos == 2 ? 1.0f : 1.0f; /* ONE (a, d); KEY_SCALE (c) */
+        case 0: return CS_COMB;
+        case 1: case 2: return CS_TEXEL; /* TEXEL0, TEXEL1 */
+        case 3: return CS_PRIM;
+        case 4: return CS_SHADE;
+        case 5: return CS_ENV;
+        case 6: return CS_ONE; /* ONE (a, d); KEY_SCALE (c) */
         default: break;
     }
     if (pos == 2) {
         switch (code) {
-            case 7: return comb[3];
-            case 8: case 9: return texel;
-            case 10: return prim[3];
-            case 11: return shade[3];
-            case 12: return env[3];
-            case 13: case 14: return 0.5f; /* LOD fractions */
-            default: return 0.0f;
+            case 7: return CS_COMB_A;
+            case 8: case 9: return CS_TEXEL;
+            case 10: return CS_PRIM_A;
+            case 11: return CS_SHADE_A;
+            case 12: return CS_ENV_A;
+            case 13: case 14: return CS_HALF; /* LOD fractions */
+            default: return CS_ZERO;
         }
     }
-    return 0.0f;
+    return CS_ZERO;
 }
 
-static float alpha_input(int pos, u32 code, const float *comb, const float *shade, const float *prim,
-                         const float *env) {
+static u8 alpha_slot(int pos, u32 code) {
     switch (code) {
-        case 0: return pos == 2 ? 0.5f : comb[3]; /* c: LOD_FRACTION */
-        case 1: case 2: return 1.0f;
-        case 3: return prim[3];
-        case 4: return shade[3];
-        case 5: return env[3];
-        case 6: return pos == 2 ? 0.5f : 1.0f; /* c: PRIM_LOD_FRAC; else ONE */
-        default: return 0.0f;
+        case 0: return pos == 2 ? CS_HALF : CS_COMB_A; /* c: LOD_FRACTION */
+        case 1: case 2: return CS_ONE;
+        case 3: return CS_PRIM_A;
+        case 4: return CS_SHADE_A;
+        case 5: return CS_ENV_A;
+        case 6: return pos == 2 ? CS_HALF : CS_ONE; /* c: PRIM_LOD_FRAC; else ONE */
+        default: return CS_ZERO;
     }
 }
 
-/* The combiner's output for a vertex with every texel input at `texel` (1 or 0): as ARGB */
-static u32 combine(u32 shade_argb, float texel) {
-    const int two = ((sOtherH >> 20) & 3) == 1;
+static void combine_compile(void) {
+    const u32 st[6] = { sCombW0, sCombW1, sOtherH & (3u << 20), sPrim, sEnv, sGeoMode & (GEO_SHADE | GEO_LIGHTING) };
     const u32 w0 = sCombW0, w1 = sCombW1;
     const u32 rgb[2][4] = {
         { (w0 >> 20) & 15, (w1 >> 28) & 15, (w0 >> 15) & 31, (w1 >> 15) & 7 },
@@ -382,57 +402,58 @@ static u32 combine(u32 shade_argb, float texel) {
         { (w0 >> 12) & 7, (w1 >> 12) & 7, (w0 >> 9) & 7, (w1 >> 9) & 7 },
         { (w1 >> 21) & 7, (w1 >> 3) & 7, (w1 >> 18) & 7, w1 & 7 },
     };
-    float shade[4], prim[4], env[4], comb[4] = { 0, 0, 0, 0 }, out[4];
+    int cyc, pos;
+
+    if (sCombCompiled && memcmp(st, sCombState, sizeof(st)) == 0) {
+        return;
+    }
+    memcpy(sCombState, st, sizeof(st));
+    sCombCompiled = 1;
+    combiner_eval();
+    for (cyc = 0; cyc < 2; cyc++) {
+        for (pos = 0; pos < 4; pos++) {
+            sCombRgb[cyc][pos] = rgb_slot(pos, rgb[cyc][pos]);
+            sCombAlpha[cyc][pos] = alpha_slot(pos, alpha[cyc][pos]);
+        }
+    }
+    sCombTwo = ((sOtherH >> 20) & 3) == 1;
+    /* without shading the RDP's shade is white */
+    sCombWhite = !(sGeoMode & GEO_SHADE) && !(sGeoMode & GEO_LIGHTING);
+    unpack(sPrim, sCombPrimF);
+    unpack(sEnv, sCombEnvF);
+}
+
+/* The combiner's output for a vertex with every texel input at `texel` (1 or 0): as ARGB */
+static u32 combine(u32 shade_argb, float texel) {
+    float shade[4], comb[4] = { 0, 0, 0, 0 }, in[CS_COUNT], out[4];
     int cyc, ch;
 
-    combiner_eval();
-    /* shade as RGBA from ARGB; without shading the RDP's shade is white */
-    if (!(sGeoMode & GEO_SHADE) && !(sGeoMode & GEO_LIGHTING)) {
+    combine_compile();
+    if (sCombWhite) {
         shade_argb = 0xFFFFFFFF;
     }
     unpack((shade_argb << 8) | (shade_argb >> 24), shade);
-    unpack(sPrim, prim);
-    unpack(sEnv, env);
-    for (cyc = 0; cyc < (two ? 2 : 1); cyc++) {
+    in[CS_TEXEL] = texel;
+    in[CS_ONE] = 1.0f;
+    in[CS_ZERO] = 0.0f;
+    in[CS_HALF] = 0.5f;
+    in[CS_PRIM_A] = sCombPrimF[3];
+    in[CS_SHADE_A] = shade[3];
+    in[CS_ENV_A] = sCombEnvF[3];
+    for (cyc = 0; cyc < (sCombTwo ? 2 : 1); cyc++) {
+        const u8 *r = sCombRgb[cyc], *al = sCombAlpha[cyc];
+
+        in[CS_COMB_A] = comb[3];
         for (ch = 0; ch < 3; ch++) {
-            const float a = rgb_input(0, rgb[cyc][0], ch, comb, shade, prim, env, texel);
-            const float b = rgb_input(1, rgb[cyc][1], ch, comb, shade, prim, env, texel);
-            const float c = rgb_input(2, rgb[cyc][2], ch, comb, shade, prim, env, texel);
-            const float d = rgb_input(3, rgb[cyc][3], ch, comb, shade, prim, env, texel);
-
-            out[ch] = (a - b) * c + d;
+            in[CS_COMB] = comb[ch];
+            in[CS_PRIM] = sCombPrimF[ch];
+            in[CS_SHADE] = shade[ch];
+            in[CS_ENV] = sCombEnvF[ch];
+            out[ch] = (in[r[0]] - in[r[1]]) * in[r[2]] + in[r[3]];
         }
-        {
-            const float a = alpha_input(0, alpha[cyc][0], comb, shade, prim, env);
-            const float b = alpha_input(1, alpha[cyc][1], comb, shade, prim, env);
-            const float c = alpha_input(2, alpha[cyc][2], comb, shade, prim, env);
-            const float d = alpha_input(3, alpha[cyc][3], comb, shade, prim, env);
-
-            out[3] = (a - b) * c + d;
-        }
+        out[3] = (in[al[0]] - in[al[1]]) * in[al[2]] + in[al[3]];
         for (ch = 0; ch < 4; ch++) {
             comb[ch] = out[ch] < 0.0f ? 0.0f : out[ch] > 1.0f ? 1.0f : out[ch];
-        }
-    }
-    {
-        /* debug: each distinct combiner state, once (the first 24) */
-        static u32 seen[24][3];
-        static int nseen;
-        int i;
-
-        for (i = 0; i < nseen; i++) {
-            if (seen[i][0] == w0 && seen[i][1] == w1 && seen[i][2] == (u32) two) {
-                break;
-            }
-        }
-        if (texel == 1.0f && i == nseen && nseen < 24) {
-            seen[nseen][0] = w0, seen[nseen][1] = w1, seen[nseen][2] = (u32) two;
-            nseen++;
-            dc_log("comb %08x %08x two %d prim %08x env %08x shade %08x geo %08x othL %08x list %d -> %.2f %.2f %.2f "
-                   "%.2f\n",
-                   (unsigned int) w0, (unsigned int) w1, two, (unsigned int) sPrim, (unsigned int) sEnv,
-                   (unsigned int) shade_argb, (unsigned int) sGeoMode, (unsigned int) sOtherL, pick_list(), comb[0],
-                   comb[1], comb[2], comb[3]);
         }
     }
     return ((u32) (comb[3] * 255.0f + 0.5f) << 24) | ((u32) (comb[0] * 255.0f + 0.5f) << 16) |
@@ -451,7 +472,54 @@ static u32 source_argb(u32 shade_argb) {
    Then fog, the blender's first cycle mixing in the fog colour by the shade alpha (where the
    RSP put the fog factor, G_FOG): both scaled by 1 - f, the fog colour * f added to the offset.
    Untextured, the offset goes into the colour. */
+/* vertex_colors' results by shade colour and the state they were computed in (the combiner,
+   its constant colours, the fog colour, shading on or off: sColorState, as a hash): a level's
+   vertex colours (its lighting) are the same each frame, and the combiner's evaluation is the
+   costly part of a triangle. Entries of other states stay for when the game comes back to
+   them (materials alternate) */
+#define COLOR_MEMO 4096
+static struct {
+    u32 shade, state, base, offset;
+} sColorMemo[COLOR_MEMO];
+static u32 sColorState[7], sColorStateHash;
+
+static void vertex_colors2(u32 shade_argb, int textured, int fog, u32 *base, u32 *offset);
+
+/* Called before a polygon's vertex_colors: the state's hash, again if the state changed */
+static void vertex_colors_state(void) {
+    const u32 st[7] = { sCombW0, sCombW1, sOtherH & (3u << 20), sPrim, sEnv, sFogColor,
+                        sGeoMode & (GEO_SHADE | GEO_LIGHTING) };
+
+    if (memcmp(st, sColorState, sizeof(st)) != 0) {
+        u32 h = 2166136261u;
+        int i;
+
+        memcpy(sColorState, st, sizeof(st));
+        for (i = 0; i < 7; i++) {
+            h = (h ^ st[i]) * 16777619u;
+        }
+        sColorStateHash = (h ^ (h >> 13)) | 1; /* never 0: an empty entry's */
+    }
+}
+
 static void vertex_colors(u32 shade_argb, int textured, int fog, u32 *base, u32 *offset) {
+    const u32 state = sColorStateHash ^ ((u32) (textured != 0) << 1) ^ ((u32) (fog != 0) << 2);
+    u32 h = shade_argb * 2654435761u ^ state * 40503u;
+
+    h = (h ^ (h >> 16)) & (COLOR_MEMO - 1);
+    if (sColorMemo[h].state == state && sColorMemo[h].shade == shade_argb) {
+        *base = sColorMemo[h].base;
+        *offset = sColorMemo[h].offset;
+        return;
+    }
+    vertex_colors2(shade_argb, textured, fog, base, offset);
+    sColorMemo[h].shade = shade_argb;
+    sColorMemo[h].state = state;
+    sColorMemo[h].base = *base;
+    sColorMemo[h].offset = *offset;
+}
+
+static void vertex_colors2(u32 shade_argb, int textured, int fog, u32 *base, u32 *offset) {
     const u32 one = combine(shade_argb, 1.0f);
     const u32 zero = textured ? combine(shade_argb, 0.0f) : 0;
     const float f = fog ? (shade_argb >> 24) / 255.0f : 0.0f;
@@ -535,7 +603,14 @@ static void mtx_from_n64(float m[4][4], const u32 *w) {
     }
 }
 
+static void load_vertices2(const u32 *w0w1);
 static void load_vertices(const u32 *w0w1) {
+    const uint64_t t = PF_T();
+
+    load_vertices2(w0w1);
+    pfVtx += PF_T() - t;
+}
+static void load_vertices2(const u32 *w0w1) {
     const u32 w0 = w0w1[0];
     const int n = ((w0 >> 20) & 0x0F) + 1, v0 = (w0 >> 16) & 0x0F;
     const Vtx_t *src = resolve(w0w1[1]);
@@ -557,6 +632,7 @@ static void load_vertices(const u32 *w0w1) {
         o->y = x * sMvp[0][1] + y * sMvp[1][1] + z * sMvp[2][1] + sMvp[3][1];
         o->z = x * sMvp[0][2] + y * sMvp[1][2] + z * sMvp[2][2] + sMvp[3][2];
         o->w = x * sMvp[0][3] + y * sMvp[1][3] + z * sMvp[2][3] + sMvp[3][3];
+        o->clip_gen = 0; /* its outcode: when a triangle first needs it */
         o->s = v->tc[0] * (1.0f / 32.0f) * sTexScaleS;
         o->t = v->tc[1] * (1.0f / 32.0f) * sTexScaleT;
         if (sGeoMode & GEO_LIGHTING) {
@@ -663,7 +739,41 @@ static int combiner_texel_product(void) {
 }
 
 /* The texture of a tile into the header key; FALSE if it cannot be had (then untextured) */
+/* Bumped by every display list command that can change what a tile's texture is (all but
+   the vertex, triangle and matrix commands and the like): tile_texture's last answer stands
+   while it, the tile and the texture cache's own generation stay the same */
+static u32 sTexState = 1;
+
+static int tile_texture2(const Tile *tile, DcTex *tex, HdrKey *hk);
+
 static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
+    static const Tile *lastTile;
+    static u32 lastState, lastGen;
+    static int lastOk;
+    static DcTex lastTex;
+    static HdrKey lastHk;
+    const u32 gen = dc_tex_generation();
+
+    if (tile == lastTile && lastState == sTexState && lastGen == gen) {
+        if (lastOk) {
+            *tex = lastTex;
+            hk->vram = lastHk.vram, hk->fmt = lastHk.fmt, hk->w = lastHk.w, hk->h = lastHk.h;
+            hk->flip = lastHk.flip, hk->clamp = lastHk.clamp;
+        } else {
+            sTexMisses++;
+        }
+        return lastOk;
+    }
+    lastOk = tile_texture2(tile, tex, hk);
+    lastTile = tile, lastState = sTexState, lastGen = dc_tex_generation();
+    if (lastOk) {
+        lastTex = *tex;
+        lastHk = *hk;
+    }
+    return lastOk;
+}
+
+static int tile_texture2(const Tile *tile, DcTex *tex, HdrKey *hk) {
     DcTexKey key;
 
     tile_key(tile, &key);
@@ -803,21 +913,31 @@ static void draw_poly(const Vert *const *v, int n) {
     hk.bsrc = (u8) sBlendSrc;
     hk.bdst = (u8) sBlendDst;
     combiner_eval();
-    if (sTexOn && sCombUsesTex && tile_texture(&sTiles[sTexTile & 7], &tex, &hk)) {
-        tile = &sTiles[sTexTile & 7];
+    {
+        const uint64_t t = PF_T();
+
+        if (sTexOn && sCombUsesTex && tile_texture(&sTiles[sTexTile & 7], &tex, &hk)) {
+            tile = &sTiles[sTexTile & 7];
+        }
+        pfTex += PF_T() - t;
     }
     {
         /* Fog: the first cycle's blender is fog colour * shade alpha + the pixel * (1 - it) */
         const int fog = ((sOtherL >> 30) & 3) == 3 && ((sOtherL >> 26) & 3) == 2;
+        const uint64_t t = PF_T();
 
+        vertex_colors_state();
         for (k = 0; k < n; k++) {
             const Vert *p = v[(k & 1) ? (k + 1) / 2 : (k == 0 ? 0 : n - k / 2)];
 
             vertex_colors(p->argb, tile != NULL, fog, &base[k], &offset[k]);
             hk.spec |= offset[k] != 0;
         }
+        pfCol += PF_T() - t;
     }
+    const uint64_t tEmit = PF_T();
     emit_header(list, &hk);
+    pfHdr += PF_T() - tEmit;
     if (tile != NULL) {
         fs = shift_factor(tile->shifts);
         ft = shift_factor(tile->shiftt);
@@ -845,19 +965,52 @@ static void draw_poly(const Vert *const *v, int n) {
         pv.oargb = offset[k];
         emit(list, &pv);
     }
+    pfEmit += PF_T() - tEmit;
 }
 
 /* A triangle of the vertex buffer, clipped against the clip planes (Sutherland-Hodgman, one
    plane after another): up to CLIP_MAX vertices left, or none */
+static void triangle2(int a, int b, int c);
 static void triangle(int a, int b, int c) {
+    const uint64_t t = PF_T();
+
+    triangle2(a, b, c);
+    pfTri += PF_T() - t;
+    pfTriN++;
+}
+static void triangle2(int a, int b, int c) {
     const Vert *v[3] = { &sVerts[a & 15], &sVerts[b & 15], &sVerts[c & 15] };
     Vert store[2][CLIP_MAX];
     const Vert *in[CLIP_MAX], *out[CLIP_MAX];
     float d[CLIP_MAX];
     int k, n = 3, plane, clipped = 0, buf = 0;
+    u32 any = 0, all = 0x1F;
 
+    /* Each corner's outcode, once per vertex and clip state: wholly inside (the usual case)
+       is drawn as it is, wholly outside one plane is dropped, only the rest is clipped */
     for (k = 0; k < 3; k++) {
+        Vert *p = &sVerts[(k == 0 ? a : k == 1 ? b : c) & 15];
+
+        if (p->clip_gen != sClipGen) {
+            u32 code = 0;
+
+            for (plane = 0; plane < CLIP_PLANES; plane++) {
+                code |= (u32) (plane_dist(p, plane) < 0.0f) << plane;
+            }
+            p->clip = code;
+            p->clip_gen = sClipGen;
+        }
+        any |= p->clip;
+        all &= p->clip;
         in[k] = v[k];
+    }
+    if (all != 0) {
+        sTrisDropped++;
+        return;
+    }
+    if (any == 0) {
+        draw_poly(in, 3);
+        return;
     }
     for (plane = 0; plane < CLIP_PLANES; plane++) {
         Vert *dst = store[buf]; /* the other buffer than the one in[] points into */
@@ -910,8 +1063,18 @@ static u32 fill_argb(u32 c) {
 }
 
 /* A screen-space quad (N64 pixels): textured from a tile if tile != NULL, else in argb */
+static void quad2(float x0, float y0, float x1, float y1, const Tile *tile, float s0, float t0, float s1, float t1,
+                  u32 argb);
 static void quad(float x0, float y0, float x1, float y1, const Tile *tile, float s0, float t0, float s1, float t1,
                  u32 argb) {
+    const uint64_t t = PF_T();
+
+    quad2(x0, y0, x1, y1, tile, s0, t0, s1, t1, argb);
+    pfRect += PF_T() - t;
+    pfRectN++;
+}
+static void quad2(float x0, float y0, float x1, float y1, const Tile *tile, float s0, float t0, float s1, float t1,
+                  u32 argb) {
     const int list = pick_list();
     HdrKey hk;
     DcTex tex;
@@ -1089,6 +1252,7 @@ typedef struct {
     const u32 *shade, *tex;
     u32 cmd;
     float yh0, xh, dxhdy;
+    float gs[4][3], gt[3][3]; /* the shade's and S/T/W's gradients, decoded once (rdp_attr) */
 } RdpTri;
 
 /* Colour (ARGB from the shade gradients, white without) and S/T/W at a point on the screen */
@@ -1098,13 +1262,13 @@ static u32 rdp_eval(const RdpTri *r, float x, float y, float stw[3]) {
     u32 argb = 0xFFFFFFFF;
     int a;
 
+    (void) g;
     if (r->cmd & 4) {
         argb = 0;
         for (a = 0; a < 4; a++) {
             float c;
 
-            rdp_attr(r->shade, a, g);
-            c = g[0] + g[2] * dy + g[1] * dx;
+            c = r->gs[a][0] + r->gs[a][2] * dy + r->gs[a][1] * dx;
             c = c < 0.0f ? 0.0f : c > 255.0f ? 255.0f : c;
             argb |= (u32) c << (a == 3 ? 24 : 16 - a * 8);
         }
@@ -1112,14 +1276,21 @@ static u32 rdp_eval(const RdpTri *r, float x, float y, float stw[3]) {
     for (a = 0; a < 3; a++) {
         stw[a] = 0.0f;
         if (r->cmd & 2) {
-            rdp_attr(r->tex, a, g);
-            stw[a] = g[0] + g[2] * dy + g[1] * dx;
+            stw[a] = r->gt[a][0] + r->gt[a][2] * dy + r->gt[a][1] * dx;
         }
     }
     return argb;
 }
 
+static void rdp_triangle2(void);
 static void rdp_triangle(void) {
+    const uint64_t t = PF_T();
+
+    rdp_triangle2();
+    pfRdp += PF_T() - t;
+    pfRdpN++;
+}
+static void rdp_triangle2(void) {
     const u32 *e = sRdp;
     RdpTri r;
     const int tile_idx = (e[0] >> 16) & 7;
@@ -1136,6 +1307,16 @@ static void rdp_triangle(void) {
     r.cmd = (e[0] >> 24) & 0x3F;
     r.shade = &e[8];
     r.tex = &e[(r.cmd & 4) ? 24 : 8];
+    {
+        int a;
+
+        for (a = 0; a < 4; a++) {
+            rdp_attr(r.shade, a, r.gs[a]);
+        }
+        for (a = 0; a < 3; a++) {
+            rdp_attr(r.tex, a, r.gt[a]);
+        }
+    }
     {
         const s32 yl = (s32) ((e[0] & 0x3FFF) << 18) >> 18, ym = (s32) (((e[1] >> 16) & 0x3FFF) << 18) >> 18;
         const s32 yh = (s32) ((e[1] & 0x3FFF) << 18) >> 18;
@@ -1179,37 +1360,48 @@ static void rdp_triangle(void) {
         if (fabsf((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])) < 0.05f) {
             continue;
         }
-    for (j = 0; j < RDP_GRID; j++) {
-        for (i = 0; i + j < RDP_GRID; i++) {
-            /* Grid points by their barycentric steps from corner 0 along 0-1 (i) and 0-2 (j):
-               the triangle (i, j) (i+1, j) (i, j+1), and the one beside it if inside */
-            const int tris = i + j + 1 < RDP_GRID ? 2 : 1;
-            int q, c;
+    {
+        /* The grid's points (i steps along 0-1, j along 0-2, i + j <= RDP_GRID), each worked
+           out once, then its triangles: (i, j) (i+1, j) (i, j+1), and the one beside it if
+           inside */
+        pvr_vertex_t gv[RDP_GRID + 1][RDP_GRID + 1];
 
-            for (q = 0; q < tris; q++) {
-                static const int pts[2][3][2] = { { { 0, 0 }, { 1, 0 }, { 0, 1 } }, { { 1, 0 }, { 1, 1 }, { 0, 1 } } };
+        for (j = 0; j <= RDP_GRID; j++) {
+            for (i = 0; i + j <= RDP_GRID; i++) {
+                const float fi = (float) i / RDP_GRID, fj = (float) j / RDP_GRID;
+                const float px = x[0] + (x[1] - x[0]) * fi + (x[2] - x[0]) * fj;
+                const float py = y[0] + (y[1] - y[0]) * fi + (y[2] - y[0]) * fj;
+                float stw[3];
+                const u32 shade = rdp_eval(&r, px, py, stw);
+                /* W: 1/w, 0x7FFF for 1 (s15.16 here); S and T: s10.5 texels times it */
+                const float w = stw[2] > 1.0f ? stw[2] : 1.0f;
+                pvr_vertex_t *pv = &gv[j][i];
+                u32 base, offset;
 
-                for (c = 0; c < 3; c++) {
-                    const float fi = (float) (i + pts[q][c][0]) / RDP_GRID, fj = (float) (j + pts[q][c][1]) / RDP_GRID;
-                    const float px = x[0] + (x[1] - x[0]) * fi + (x[2] - x[0]) * fj;
-                    const float py = y[0] + (y[1] - y[0]) * fi + (y[2] - y[0]) * fj;
-                    float stw[3];
-                    const u32 shade = rdp_eval(&r, px, py, stw);
-                    /* W: 1/w, 0x7FFF for 1 (s15.16 here); S and T: s10.5 texels times it */
-                    const float w = stw[2] > 1.0f ? stw[2] : 1.0f;
-                    pvr_vertex_t pv;
-                    u32 base, offset;
+                vertex_colors2(shade, textured, fog, &base, &offset);
+                pv->x = px * SCALE;
+                pv->y = py * SCALE;
+                pv->z = (r.cmd & 2) ? w * (1.0f / 32768.0f) * 1e-4f : Z_2D;
+                pv->u = textured ? (stw[0] / w * 1024.0f * fs - os) / tex.w : 0.0f;
+                pv->v = textured ? (stw[1] / w * 1024.0f * ft - ot) / tex.h : 0.0f;
+                pv->argb = list == L_OP ? (base | 0xFF000000) : base;
+                pv->oargb = offset;
+            }
+        }
+        for (j = 0; j < RDP_GRID; j++) {
+            for (i = 0; i + j < RDP_GRID; i++) {
+                const int tris = i + j + 1 < RDP_GRID ? 2 : 1;
+                int q, c;
 
-                    vertex_colors(shade, textured, fog, &base, &offset);
-                    pv.flags = c == 2 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-                    pv.x = px * SCALE;
-                    pv.y = py * SCALE;
-                    pv.z = (r.cmd & 2) ? w * (1.0f / 32768.0f) * 1e-4f : Z_2D;
-                    pv.u = textured ? (stw[0] / w * 1024.0f * fs - os) / tex.w : 0.0f;
-                    pv.v = textured ? (stw[1] / w * 1024.0f * ft - ot) / tex.h : 0.0f;
-                    pv.argb = list == L_OP ? (base | 0xFF000000) : base;
-                    pv.oargb = offset;
-                    emit(list, &pv);
+                for (q = 0; q < tris; q++) {
+                    static const int pts[2][3][2] = { { { 0, 0 }, { 1, 0 }, { 0, 1 } }, { { 1, 0 }, { 1, 1 }, { 0, 1 } } };
+
+                    for (c = 0; c < 3; c++) {
+                        pvr_vertex_t pv = gv[j + pts[q][c][1]][i + pts[q][c][0]];
+
+                        pv.flags = c == 2 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+                        emit(list, &pv);
+                    }
                 }
             }
         }
@@ -1228,6 +1420,15 @@ static void walk(const u32 *dl) {
         const u32 *cur = dl;
 
         dl += 2;
+        switch (w0 >> 24) {
+            case F3D_VTX: case F3D_TRI1: case F3D_TRI4: case F3D_MTX: case F3D_POPMTX:
+            case F3D_SETGEOMETRYMODE: case F3D_CLEARGEOMETRYMODE: case RDP_SETPRIMCOLOR:
+            case RDP_SETENVCOLOR: case RDP_SETFOGCOLOR:
+                break;
+            default:
+                sTexState++; /* see tile_texture */
+                break;
+        }
         switch (w0 >> 24) {
             case F3D_DL: {
                 const u32 *sub = resolve(w1);
@@ -1334,6 +1535,7 @@ static void walk(const u32 *dl) {
 
                         for (k = 0; k < 3; k++) {
                             sVpScale[k] = vp[k] / 4.0f;
+                            sClipGen++;
                             sVpTrans[k] = vp[4 + k] / 4.0f;
                         }
                     }
@@ -1526,6 +1728,7 @@ static void walk(const u32 *dl) {
                 strip_flush();
                 sScX0 = ((w0 >> 12) & 0xFFF) / 4.0f, sScY0 = (w0 & 0xFFF) / 4.0f;
                 sScX1 = ((w1 >> 12) & 0xFFF) / 4.0f, sScY1 = (w1 & 0xFFF) / 4.0f;
+                sClipGen++;
                 break;
             case RDP_FILLRECT: {
                 /* Over the Z buffer: nothing to draw. A fill of the colour buffer over most of
@@ -1558,6 +1761,13 @@ static void walk(const u32 *dl) {
 /* A graphics task (osSpTaskStartGo): its list is task->t.data_ptr, drawn as one frame */
 void dc_gfx_run_task(OSTask *task) {
     static u32 frame;
+    /* Timing (microseconds, summed over the frames between two reports): the time from one
+       frame's start to the next's (the frame period), the display list's interpretation, the
+       wait for the PowerVR to finish the previous scene, the lists' submission */
+    static uint64_t tPrev, sumPeriod, sumWalk, sumWait, sumSubmit;
+    static u32 nTimed;
+    const uint64_t t0 = timer_us_gettime64();
+    uint64_t t1, t2, t3;
     const u32 *dl = resolve((u32) task->t.data_ptr);
     int l, i;
 
@@ -1610,10 +1820,13 @@ void dc_gfx_run_task(OSTask *task) {
     sRdpCount = sRdpNeed = 0;
     sScX0 = sScY0 = 0.0f;
     sScX1 = 640.0f / sScale, sScY1 = 480.0f / sScale;
+    sClipGen++;
     walk(dl);
     strip_flush();
+    t1 = timer_us_gettime64();
 
     pvr_wait_ready();
+    t2 = timer_us_gettime64();
     pvr_scene_begin();
     for (l = 0; l < L_COUNT; l++) {
         pvr_list_begin(sListIds[l]);
@@ -1623,8 +1836,45 @@ void dc_gfx_run_task(OSTask *task) {
         pvr_list_finish();
     }
     pvr_scene_finish();
+    t3 = timer_us_gettime64();
+    if (tPrev != 0) {
+        sumPeriod += t0 - tPrev;
+        sumWalk += t1 - t0;
+        sumWait += t2 - t1;
+        sumSubmit += t3 - t2;
+        nTimed++;
+    }
+    tPrev = t0;
 
     frame++;
+    if (frame % 120 == 0 && nTimed != 0) {
+        dc_log("gfx time: %u.%u ms a frame (%u.%u fps): display list %u.%u ms, PowerVR wait %u.%u ms, "
+               "submission %u.%u ms\n",
+               (unsigned int) (sumPeriod / nTimed / 1000), (unsigned int) (sumPeriod / nTimed / 100 % 10),
+               (unsigned int) (nTimed * 1000000ull / sumPeriod), (unsigned int) (nTimed * 10000000ull / sumPeriod % 10),
+               (unsigned int) (sumWalk / nTimed / 1000), (unsigned int) (sumWalk / nTimed / 100 % 10),
+               (unsigned int) (sumWait / nTimed / 1000), (unsigned int) (sumWait / nTimed / 100 % 10),
+               (unsigned int) (sumSubmit / nTimed / 1000), (unsigned int) (sumSubmit / nTimed / 100 % 10));
+        {
+            extern u32 dc_tex_calls, dc_tex_convs, dc_tex_sums, dc_tex_flushes;
+            extern uint64_t dc_tex_us, dc_tex_conv_us, dc_tex_sum_us;
+
+            if (DC_PERF_DETAIL) dc_log("tex time: %u calls/frame %u us/frame, %u conversions %u us, %u checksums %u us, %u flushes, cache %d\n",
+                   (unsigned int) (dc_tex_calls / nTimed), (unsigned int) (dc_tex_us / nTimed),
+                   (unsigned int) dc_tex_convs, (unsigned int) (dc_tex_conv_us / nTimed),
+                   (unsigned int) dc_tex_sums, (unsigned int) (dc_tex_sum_us / nTimed), (unsigned int) dc_tex_flushes, dc_tex_count());
+            if (DC_PERF_DETAIL) dc_log("dl parts: %u tris/frame, triangle() %u us (texture %u, colours %u, emission %u of which headers %u), vertices %u us\n",
+                   (unsigned int) (pfTriN / nTimed), (unsigned int) (pfTri / nTimed / 1000), (unsigned int) (pfTex / nTimed / 1000),
+                   (unsigned int) (pfCol / nTimed / 1000), (unsigned int) (pfEmit / nTimed / 1000), (unsigned int) (pfHdr / nTimed / 1000), (unsigned int) (pfVtx / nTimed / 1000));
+            if (DC_PERF_DETAIL) dc_log("dl parts: %u raw RDP triangles %u us, %u rectangles %u us\n", (unsigned int) (pfRdpN / nTimed),
+                   (unsigned int) (pfRdp / nTimed / 1000), (unsigned int) (pfRectN / nTimed), (unsigned int) (pfRect / nTimed / 1000));
+            pfTri = pfTriN = pfTex = pfCol = pfEmit = pfVtx = pfHdr = pfRdp = pfRdpN = pfRect = pfRectN = 0;
+            dc_tex_calls = dc_tex_convs = dc_tex_sums = dc_tex_flushes = 0;
+            dc_tex_us = dc_tex_conv_us = dc_tex_sum_us = 0;
+        }
+        sumPeriod = sumWalk = sumWait = sumSubmit = 0;
+        nTimed = 0;
+    }
     if (frame == 30 || frame % 120 == 0) {
         dc_log("gfx frame %u: %u triangles (%d/%d/%d blocks op/pt/tr), %u clipped, %u dropped, %u culled, %u without "
                "their texture\n",

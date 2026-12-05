@@ -22,6 +22,11 @@
 #include "dc_tex.h"
 #include <malloc.h>
 #include <math.h>
+#include <arch/timer.h>
+#ifndef DC_PERF_DETAIL
+#define DC_PERF_DETAIL 0
+#endif
+#define DC_TEX_T() (DC_PERF_DETAIL ? timer_us_gettime64() : 0)
 
 #define CACHE_SIZE 512 /* also the size of sStale */
 
@@ -39,6 +44,13 @@ static Entry sCache[CACHE_SIZE];
 static int sCount;
 static int sFlush;
 static u32 sFrame;
+/* Bumped whenever what dc_tex_get answers could change (a new frame, regions noted or
+   forgotten, entries removed): its memo of the last answer is good while this stays */
+static u32 sGen = 1;
+/* The entries by their key's hash (open addressing, -1 empty), rebuilt when entries move */
+#define HASH_SIZE 1024
+static s16 sHash[HASH_SIZE];
+static int sHashValid;
 static u16 *sBuf; /* conversion scratch (malloc'd once: up to 1024x1024 texels) */
 
 /* The end of the program's code and of its initialized data (the linker's _etext, _edata;
@@ -61,6 +73,7 @@ static struct {
 static int sSwappedNext, sSwappedCount;
 
 void dc_tex_note_swapped(const void *p, u32 bytes) {
+    sGen++;
     sSwapped[sSwappedNext].start = p;
     sSwapped[sSwappedNext].end = (const u8 *) p + bytes;
     sSwappedNext = (sSwappedNext + 1) % SWAPPED_MAX;
@@ -78,13 +91,19 @@ static struct {
 static int sBeNext, sBeCount;
 
 void dc_tex_note_be(const void *p, u32 bytes) {
+    static const void *last;
     int i;
 
+    if (p == last) {
+        return; /* noted just before (the same image loaded again) */
+    }
     for (i = 0; i < sBeCount; i++) {
         if (sBe[i].start == p) {
             return;
         }
     }
+    last = p;
+    sGen++;
     sBe[sBeNext].start = p;
     sBe[sBeNext].end = (const u8 *) p + bytes;
     sBeNext = (sBeNext + 1) % BE_MAX;
@@ -119,6 +138,7 @@ void dc_tex_forget(const void *p, u32 bytes) {
     if (DC_TEX_FORGET_OFF) {
         return;
     }
+    sGen++;
     for (i = 0; i < sSwappedCount; i++) {
         if (sSwapped[i].start >= lo && sSwapped[i].start < hi) {
             sSwapped[i].start = sSwapped[i].end = NULL;
@@ -299,6 +319,7 @@ void dc_tex_new_frame(void) {
     int j;
 
     sFrame++;
+    sGen++;
     /* stale entries: freed, the last ones moved into their places */
     for (j = 0; j < sCount && !sFlush;) {
         if (sStale[j]) {
@@ -307,6 +328,7 @@ void dc_tex_new_frame(void) {
             sCache[j] = sCache[sCount];
             sStale[j] = sStale[sCount];
             sStale[sCount] = 0;
+            sHashValid = 0;
         } else {
             j++;
         }
@@ -320,6 +342,7 @@ void dc_tex_new_frame(void) {
         sCount = 0;
         sFlush = 0;
         memset(sStale, 0, sizeof(sStale));
+        sHashValid = 0;
     }
 }
 
@@ -333,9 +356,17 @@ static u32 src_bytes(const DcTexKey *k) {
 /* A checksum of the texels and the palette */
 static u32 checksum(const DcTexKey *k) {
     const u8 *b = k->src;
-    u32 n = src_bytes(k), i, sum = 2166136261u;
+    u32 n = src_bytes(k), i = 0, sum = 2166136261u;
 
-    for (i = 0; i < n; i++) {
+    /* by words where aligned (4 times fewer steps), the rest by bytes */
+    if (((u32) b & 3) == 0) {
+        const u32 *w = (const u32 *) b;
+
+        for (; i + 4 <= n; i += 4) {
+            sum = (sum ^ w[i / 4]) * 16777619u;
+        }
+    }
+    for (; i < n; i++) {
         sum = (sum ^ b[i]) * 16777619u;
     }
     if (k->tlut != NULL) {
@@ -437,7 +468,82 @@ static void convert(const DcTexKey *k, pvr_ptr_t vram, u16 w, u16 h) {
     pvr_txr_load(sBuf, vram, (size_t) w * h * 2);
 }
 
+static u32 key_hash(const DcTexKey *k) {
+    const u32 *w = (const u32 *) k;
+    u32 h = 2166136261u;
+    unsigned int i;
+
+    for (i = 0; i < sizeof(*k) / 4; i++) {
+        h = (h ^ w[i]) * 16777619u;
+    }
+    return h ^ (h >> 15);
+}
+
+static void hash_insert(int idx) {
+    u32 h = key_hash(&sCache[idx].key) & (HASH_SIZE - 1);
+
+    while (sHash[h] >= 0) {
+        h = (h + 1) & (HASH_SIZE - 1);
+    }
+    sHash[h] = (s16) idx;
+}
+
+static Entry *hash_find(const DcTexKey *k) {
+    u32 h;
+
+    if (!sHashValid) {
+        int i;
+
+        memset(sHash, 0xFF, sizeof(sHash));
+        for (i = 0; i < sCount; i++) {
+            hash_insert(i);
+        }
+        sHashValid = 1;
+    }
+    for (h = key_hash(k) & (HASH_SIZE - 1); sHash[h] >= 0; h = (h + 1) & (HASH_SIZE - 1)) {
+        Entry *e = &sCache[sHash[h]];
+
+        if (memcmp(&e->key, k, sizeof(*k)) == 0) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+/* Counters for the renderer's timing report (times only with DC_PERF_DETAIL) */
+u32 dc_tex_calls, dc_tex_convs, dc_tex_sums, dc_tex_flushes;
+uint64_t dc_tex_us, dc_tex_conv_us, dc_tex_sum_us;
+static int dc_tex_get2(const DcTexKey *k, DcTex *out);
 int dc_tex_get(const DcTexKey *k, DcTex *out) {
+    /* Answers by the key as given (before the regions are looked up), while nothing changed:
+       a frame's triangles keep coming back to the same few textures */
+    #define MEMO_SIZE 64
+    static struct {
+        DcTexKey key;
+        DcTex out;
+        u32 gen;
+    } memo[MEMO_SIZE];
+    const uint64_t t = DC_TEX_T();
+    const u32 h = key_hash(k) & (MEMO_SIZE - 1);
+    int r;
+
+    dc_tex_calls++;
+    if (memo[h].gen == sGen && memcmp(&memo[h].key, k, sizeof(*k)) == 0) {
+        *out = memo[h].out;
+        dc_tex_us += DC_TEX_T() - t;
+        return 1;
+    }
+    r = dc_tex_get2(k, out);
+    if (r) {
+        memo[h].key = *k;
+        memo[h].out = *out;
+        memo[h].gen = sGen;
+    }
+    dc_tex_us += DC_TEX_T() - t;
+    return r;
+}
+
+static int dc_tex_get2(const DcTexKey *k, DcTex *out) {
     Entry *e = NULL;
     int i;
 
@@ -454,18 +560,20 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
         kk.be2 = !kk.n64words2 && in_be(kk.src2);
     }
     k = &kk;
-    for (i = 0; i < sCount; i++) {
-        if (memcmp(&sCache[i].key, k, sizeof(*k)) == 0) {
-            e = &sCache[i];
-            break;
-        }
-    }
+    (void) i;
+    e = hash_find(k);
     if (e != NULL && e->dynamic && e->used != sFrame) {
         /* once a frame: the game may have written another image at the same address */
+        uint64_t t = DC_TEX_T();
         const u32 sum = checksum(k);
 
+        dc_tex_sums++;
+        dc_tex_sum_us += DC_TEX_T() - t;
         if (sum != e->sum) {
+            t = DC_TEX_T();
             convert(k, e->vram, e->w, e->h);
+            dc_tex_convs++;
+            dc_tex_conv_us += DC_TEX_T() - t;
             e->sum = sum;
         }
     }
@@ -483,12 +591,22 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
             return 0;
         }
         if (sCount == CACHE_SIZE || (vram = pvr_mem_malloc((size_t) w * h * 2)) == NULL) {
+            if (!sFlush) dc_tex_flushes++;
             sFlush = 1; /* full: emptied at the next frame */
             return 0;
         }
-        convert(k, vram, w, h);
+        {
+            const uint64_t t = DC_TEX_T();
+
+            convert(k, vram, w, h);
+            dc_tex_convs++;
+            dc_tex_conv_us += DC_TEX_T() - t;
+        }
         e = &sCache[sCount++];
         e->key = *k;
+        if (sHashValid) {
+            hash_insert(sCount - 1);
+        }
         e->vram = vram;
         e->w = w;
         e->h = h;
@@ -505,4 +623,12 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
     out->h = e->h;
     out->fmt = e->fmt | PVR_TXRFMT_NONTWIDDLED;
     return 1;
+}
+
+u32 dc_tex_generation(void) {
+    return sGen;
+}
+
+int dc_tex_count(void) {
+    return sCount;
 }

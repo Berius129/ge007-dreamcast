@@ -644,6 +644,33 @@ Intro sequence and stability:
   waits too long for room in the FIFO, which two threads writing at once can cause (logs
   that stopped mid-run while the game went on).
 
+### Frame rate
+
+Every 120 frames the log reports the frame period and its parts (`gfx time`: the display
+list's interpretation, the wait for the PowerVR, the lists' submission). Built with
+`DC_CFLAGS=-DDC_PERF_DETAIL=1`, it also splits the display list (texture lookups, colours,
+emission, vertices, raw RDP triangles, rectangles: the timers themselves cost a few ms).
+The PowerVR never held a frame up: the time went to the display list, on the CPU. On Dam's
+opening flyover (2,000-3,400 triangles) it took 90-200 ms a frame (4-9 fps), menus and the
+gun barrel 15-25 ms; the game's own frame ~15-18 ms.
+
+- **Colours:** the combiner was decoded per vertex, twice (texels at 1 and 0), through
+  switches. It is compiled into input slots once per state (`combine_compile`), and the
+  results are kept by shade colour and a hash of the state (`vertex_colors`: 4096 entries; a
+  level's lit vertex colours come back each frame, materials alternate).
+- **Texture lookups:** each textured triangle searched the cache linearly (512 keys of 56
+  bytes) and the big-endian and decompressed regions (up to 1024 each). Now: the tile's last
+  answer while no texture command came in between (`sTexState`) and the cache stays the same
+  (`dc_tex_generation`); a 64-entry memo by key; a hash table of the entries.
+- **Dynamic textures' checksum** by words.
+- **Clipping:** each vertex's outcode once per clip state (scissor, viewport): a triangle
+  wholly inside is drawn without clipping, wholly outside one plane dropped.
+- **The sky's raw RDP triangles:** each grid point was evaluated for every grid triangle
+  touching it (576 colour and S/T/W evaluations a triangle, gradients decoded each time):
+  now the 45 points of each piece once, the gradients once.
+- **Result** (demo 0): menus and the intro 50-58 fps, Dam's gameplay 50-56, its flyover
+  18 fps at its heaviest (display list 35 ms for ~2,000 triangles).
+
 ### Screenshots
 
 `dc/tools/shots/run_and_shoot.sh <seconds> <dir> <second>...` runs the disc in Flycast and
