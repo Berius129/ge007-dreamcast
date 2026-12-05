@@ -940,16 +940,64 @@ static float overlay_z(HdrKey *hk, int list) {
     return sOverlayZ;
 }
 
+/* What draw_poly works out from the state alone (list, header, texture, its coordinates'
+   factors), kept while no state command, texture command or texture cache change came in
+   between: consecutive triangles of a mesh share it */
+static struct {
+    u32 stateGen, texState, texGen; /* 0: none */
+    int list, decal, fog, texMiss;
+    int blendSrc, blendDst;
+    float alphaScale;
+    HdrKey hk; /* before the overlay depth and the offset colour */
+    const Tile *tile;
+    float fs, ft, os, ot, iw2, ih2;
+} sPoly;
+
+static void poly_setup(void) {
+    DcTex tex;
+
+    sPoly.stateGen = sStateGen, sPoly.texState = sTexState, sPoly.texGen = dc_tex_generation();
+    sPoly.decal = (sOtherL & RM_ZMODE_MASK) == RM_ZMODE_DEC;
+    /* Fog: the first cycle's blender is fog colour * shade alpha + the pixel * (1 - it) */
+    sPoly.fog = ((sOtherL >> 30) & 3) == 3 && ((sOtherL >> 26) & 3) == 2;
+    sPoly.list = pick_list();
+    sPoly.blendSrc = sBlendSrc, sPoly.blendDst = sBlendDst, sPoly.alphaScale = sAlphaScale;
+    memset(&sPoly.hk, 0, sizeof(sPoly.hk));
+    sPoly.hk.depthcmp = (sGeoMode & GEO_ZBUFFER) && (sOtherL & RM_Z_CMP)
+                            ? (sPoly.decal ? PVR_DEPTHCMP_GEQUAL : PVR_DEPTHCMP_GREATER)
+                            : PVR_DEPTHCMP_ALWAYS;
+    sPoly.hk.zwrite = sPoly.list != L_TR && (sOtherL & RM_Z_UPD);
+    sPoly.hk.bsrc = (u8) sBlendSrc;
+    sPoly.hk.bdst = (u8) sBlendDst;
+    combiner_eval();
+    sPoly.tile = NULL;
+    sPoly.texMiss = 0;
+    sPoly.fs = sPoly.ft = 1.0f, sPoly.os = sPoly.ot = sPoly.iw2 = sPoly.ih2 = 0.0f;
+    if (sTexOn && sCombUsesTex) {
+        const Tile *tile = &sTiles[sTexTile & 7];
+        const int misses = sTexMisses;
+
+        if (tile_texture(tile, &tex, &sPoly.hk)) {
+            sPoly.tile = tile;
+            sPoly.fs = shift_factor(tile->shifts);
+            sPoly.ft = shift_factor(tile->shiftt);
+            sPoly.os = tile->uls / 4.0f;
+            sPoly.ot = tile->ult / 4.0f;
+            sPoly.iw2 = 1.0f / tex.w;
+            sPoly.ih2 = 1.0f / tex.h;
+        }
+        sPoly.texMiss = sTexMisses != misses;
+    }
+}
+
 static void draw_poly(const Vert *const *v, int n) {
     pvr_vertex_t pv;
-    DcTex tex;
-    const Tile *tile = NULL;
+    const Tile *tile;
     HdrKey hk;
-    float fs = 1.0f, ft = 1.0f, os = 0.0f, ot = 0.0f, iw2 = 0.0f, ih2 = 0.0f;
+    float fs, ft, os, ot, iw2, ih2;
     u32 base[CLIP_MAX], offset[CLIP_MAX];
     float ovz = 0.0f; /* an overlay's depth (overlay_z) */
-    const int decal = (sOtherL & RM_ZMODE_MASK) == RM_ZMODE_DEC;
-    int k, list;
+    int decal, k, list;
 
     if (sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) {
         /* Face culling as the RSP does it, on the screen-space winding. The screen area of
@@ -965,31 +1013,27 @@ static void draw_poly(const Vert *const *v, int n) {
         }
     }
     sTris++;
-    list = pick_list();
-    memset(&hk, 0, sizeof(hk));
-    hk.depthcmp = (sGeoMode & GEO_ZBUFFER) && (sOtherL & RM_Z_CMP)
-                      ? (decal ? PVR_DEPTHCMP_GEQUAL : PVR_DEPTHCMP_GREATER)
-                      : PVR_DEPTHCMP_ALWAYS;
-    hk.zwrite = list != L_TR && (sOtherL & RM_Z_UPD);
+    {
+        const uint64_t t = PF_T();
+
+        if (sPoly.stateGen != sStateGen || sPoly.texState != sTexState || sPoly.texGen != dc_tex_generation()) {
+            poly_setup();
+        } else {
+            /* pick_list's side effects, as poly_setup left them */
+            sBlendSrc = sPoly.blendSrc, sBlendDst = sPoly.blendDst, sAlphaScale = sPoly.alphaScale;
+            sTexMisses += sPoly.texMiss;
+        }
+        pfTex += PF_T() - t;
+    }
+    list = sPoly.list, decal = sPoly.decal, tile = sPoly.tile, hk = sPoly.hk;
+    fs = sPoly.fs, ft = sPoly.ft, os = sPoly.os, ot = sPoly.ot, iw2 = sPoly.iw2, ih2 = sPoly.ih2;
     if (hk.depthcmp != PVR_DEPTHCMP_ALWAYS) {
         sDepthSeen = 1;
     } else if (sDepthSeen) {
         ovz = overlay_z(&hk, list);
     }
-    hk.bsrc = (u8) sBlendSrc;
-    hk.bdst = (u8) sBlendDst;
-    combiner_eval();
     {
-        const uint64_t t = PF_T();
-
-        if (sTexOn && sCombUsesTex && tile_texture(&sTiles[sTexTile & 7], &tex, &hk)) {
-            tile = &sTiles[sTexTile & 7];
-        }
-        pfTex += PF_T() - t;
-    }
-    {
-        /* Fog: the first cycle's blender is fog colour * shade alpha + the pixel * (1 - it) */
-        const int fog = ((sOtherL >> 30) & 3) == 3 && ((sOtherL >> 26) & 3) == 2;
+        const int fog = sPoly.fog;
         const uint64_t t = PF_T();
 
         vertex_colors_state();
@@ -1004,14 +1048,6 @@ static void draw_poly(const Vert *const *v, int n) {
     const uint64_t tEmit = PF_T();
     emit_header(list, &hk);
     pfHdr += PF_T() - tEmit;
-    if (tile != NULL) {
-        fs = shift_factor(tile->shifts);
-        ft = shift_factor(tile->shiftt);
-        os = tile->uls / 4.0f;
-        ot = tile->ult / 4.0f;
-        iw2 = 1.0f / tex.w;
-        ih2 = 1.0f / tex.h;
-    }
     for (k = 0; k < n; k++) {
         const Vert *p = v[(k & 1) ? (k + 1) / 2 : (k == 0 ? 0 : n - k / 2)];
         const float iw = 1.0f / p->w;
@@ -1885,6 +1921,7 @@ void dc_gfx_run_task(OSTask *task) {
     sVpTrans[0] = 160.0f, sVpTrans[1] = 120.0f, sVpTrans[2] = 511.0f;
     sTris = sTrisDropped = sTrisCulled = sTrisClipped = 0;
     sDepthSeen = 0;
+    sPoly.stateGen = 0;
     sOverlayZ = OVERLAY_Z;
     sTexOn = 0;
     sTexMisses = 0;

@@ -699,6 +699,9 @@ What it found, and what was done:
   sky's raw RDP triangles use the memo too.
 - **Culling** takes the winding's sign from det(x y w) times w0 w1 w2, without the six
   divisions to the screen; outcodes are written out instead of a switch per plane.
+- **Polygon setup** (list, header, texture and its coordinates' factors) is kept in `sPoly`
+  while no state command (`sStateGen`), texture command (`sTexState`) or texture cache change
+  came in between: a mesh's triangles share it. 5-9% off the heaviest display lists.
 - **Result** (demo 0): gameplay and menus ~17 ms a frame (58-60 fps; 20-24 ms before), the
   opening flyover 25-50 ms (45-63 ms before), its display list 28-32 ms at the heaviest.
 
