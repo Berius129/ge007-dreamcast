@@ -518,7 +518,11 @@ Intro sequence and stability:
   hides, the receiver over it). What is drawn without the depth test after a depth-tested
   triangle of the frame (an overlay: the gun, the HUD) gets a depth in front of the scene that
   grows with the order it is drawn in, and an equal-or-nearer test: the N64's order, whatever
-  the list. What comes before the world (the sky, backgrounds) still writes none.
+  the list. What comes before the world (the sky, backgrounds) still writes none. Such
+  triangles are held back until it is known what follows them: when depth-tested ones come
+  next, they were part of the scene and go as they are (untested, at their own depth). Dam's
+  mountains are drawn without depth through the fence's portal (its scissor their outline),
+  the fence after them; as overlays they covered the fence (a blue patch over it).
 - **RGBA4 and RGBA8 textures:** the RDP has no such texel formats and reads them as I4 and
   I8. The shadow under Bond in the gun barrel intro is one: `texSelect` looks for its texture
   in the global pool, the intro loaded it into its own, and the image entry's format (RGBA,

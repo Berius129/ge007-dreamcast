@@ -940,6 +940,47 @@ static float overlay_z(HdrKey *hk, int list) {
     return sOverlayZ;
 }
 
+/* Triangles without the depth test after depth-tested ones are held back here until it is
+   known what follows them. Depth-tested triangles after them: they were part of the scene
+   (Dam's mountains, drawn without depth through the fence's portal, its scissor their
+   outline, then the fence over them), sent as they are, untested and at their own depth, in
+   the order drawn. Else (the gun, the HUD, the frame's end): overlays (overlay_z) */
+#define PEND_POLYS 1024
+#define PEND_VERTS 4096
+static struct {
+    HdrKey hk;
+    u8 list, n;
+    u16 first;
+} sPend[PEND_POLYS];
+static pvr_vertex_t sPendV[PEND_VERTS];
+static int sPendN, sPendVN;
+
+static void emit(int list, const void *blk);
+static void emit_header(int list, const HdrKey *k);
+
+static void overlay_flush(int as_overlay) {
+    int i, k;
+
+    for (i = 0; i < sPendN; i++) {
+        HdrKey hk = sPend[i].hk;
+        const int list = sPend[i].list;
+        pvr_vertex_t *pv = &sPendV[sPend[i].first];
+
+        if (as_overlay) {
+            const float z = overlay_z(&hk, list);
+
+            for (k = 0; k < sPend[i].n; k++) {
+                pv[k].z = z;
+            }
+        }
+        emit_header(list, &hk);
+        for (k = 0; k < sPend[i].n; k++) {
+            emit(list, &pv[k]);
+        }
+    }
+    sPendN = sPendVN = 0;
+}
+
 /* What draw_poly works out from the state alone (list, header, texture, its coordinates'
    factors), kept while no state command, texture command or texture cache change came in
    between: consecutive triangles of a mesh share it */
@@ -996,8 +1037,7 @@ static void draw_poly(const Vert *const *v, int n) {
     HdrKey hk;
     float fs, ft, os, ot, iw2, ih2;
     u32 base[CLIP_MAX], offset[CLIP_MAX];
-    float ovz = 0.0f; /* an overlay's depth (overlay_z) */
-    int decal, k, list;
+    int decal, k, list, pend;
 
     if (sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) {
         /* Face culling as the RSP does it, on the screen-space winding. The screen area of
@@ -1027,10 +1067,17 @@ static void draw_poly(const Vert *const *v, int n) {
     }
     list = sPoly.list, decal = sPoly.decal, tile = sPoly.tile, hk = sPoly.hk;
     fs = sPoly.fs, ft = sPoly.ft, os = sPoly.os, ot = sPoly.ot, iw2 = sPoly.iw2, ih2 = sPoly.ih2;
+    pend = 0;
     if (hk.depthcmp != PVR_DEPTHCMP_ALWAYS) {
+        if (sPendN != 0) {
+            overlay_flush(0); /* the untested triangles before were the scene's */
+        }
         sDepthSeen = 1;
     } else if (sDepthSeen) {
-        ovz = overlay_z(&hk, list);
+        if (sPendN == PEND_POLYS || sPendVN + n > PEND_VERTS) {
+            overlay_flush(1);
+        }
+        pend = 1;
     }
     {
         const int fog = sPoly.fog;
@@ -1046,7 +1093,15 @@ static void draw_poly(const Vert *const *v, int n) {
         pfCol += PF_T() - t;
     }
     const uint64_t tEmit = PF_T();
-    emit_header(list, &hk);
+    if (pend) {
+        sPend[sPendN].hk = hk;
+        sPend[sPendN].list = (u8) list;
+        sPend[sPendN].n = (u8) n;
+        sPend[sPendN].first = (u16) sPendVN;
+        sPendN++;
+    } else {
+        emit_header(list, &hk);
+    }
     pfHdr += PF_T() - tEmit;
     for (k = 0; k < n; k++) {
         const Vert *p = v[(k & 1) ? (k + 1) / 2 : (k == 0 ? 0 : n - k / 2)];
@@ -1055,7 +1110,7 @@ static void draw_poly(const Vert *const *v, int n) {
         pv.flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         pv.x = (p->x * iw * sVpScale[0] + sVpTrans[0]) * SCALE;
         pv.y = (-p->y * iw * sVpScale[1] + sVpTrans[1]) * SCALE;
-        pv.z = ovz != 0.0f ? ovz : decal ? iw * DECAL_BIAS : iw;
+        pv.z = decal ? iw * DECAL_BIAS : iw;
         pv.u = tile != NULL ? (p->s * fs - os) * iw2 : 0.0f;
         pv.v = tile != NULL ? (p->t * ft - ot) * ih2 : 0.0f;
         pv.argb = base[k];
@@ -1065,7 +1120,11 @@ static void draw_poly(const Vert *const *v, int n) {
             pv.argb = (pv.argb & 0x00FFFFFF) | ((u32) ((pv.argb >> 24) * sAlphaScale) << 24);
         }
         pv.oargb = offset[k];
-        emit(list, &pv);
+        if (pend) {
+            sPendV[sPendVN++] = pv;
+        } else {
+            emit(list, &pv);
+        }
     }
     pfEmit += PF_T() - tEmit;
 }
@@ -1211,6 +1270,7 @@ static void quad2(float x0, float y0, float x1, float y1, const Tile *tile, floa
     memset(&hk, 0, sizeof(hk));
     hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
     hk.zwrite = 0;
+    overlay_flush(1); /* in the order drawn */
     z = sDepthSeen ? overlay_z(&hk, list) : Z_2D;
     hk.bsrc = (u8) sBlendSrc;
     hk.bdst = (u8) sBlendDst;
@@ -1266,6 +1326,7 @@ static void strip_flush(void) {
     key.stride = (u16) (sStrip.row_bytes * 8 / (sStrip.tile.siz == 3 ? 32u : (4u << sStrip.tile.siz)));
     memset(&hk, 0, sizeof(hk));
     hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
+    overlay_flush(1); /* in the order drawn */
     z = sDepthSeen ? overlay_z(&hk, list) : Z_2D;
     hk.bsrc = (u8) sBlendSrc;
     hk.bdst = (u8) sBlendDst;
@@ -1457,6 +1518,7 @@ static void rdp_triangle2(void) {
         os = tile->uls / 4.0f, ot = tile->ult / 4.0f;
     }
     hk.spec = 1;
+    overlay_flush(1); /* in the order drawn */
     emit_header(list, &hk);
     sGeoMode |= GEO_SHADE; /* the shade is the command's own */
     sStateGen++;
@@ -1940,6 +2002,7 @@ void dc_gfx_run_task(OSTask *task) {
     sClipGen++;
     walk(dl);
     strip_flush();
+    overlay_flush(1);
     t1 = timer_us_gettime64();
 
     pvr_wait_ready();
