@@ -174,6 +174,7 @@ static DcLight sLights[8];
 static int sNumLights = 1;
 static float sLookX[3] = { 1, 0, 0 }, sLookY[3] = { 0, 1, 0 };
 static int sCombUsesTex = 1, sCombSrc = SRC_SHADE;
+static int sCombTexA = 1; /* the combiner's alpha reads a texel's alpha */
 static u32 sCombW0, sCombW1; /* the last G_SETCOMBINE */
 static int sCombShade = 1, sCombPrim, sCombEnv;
 static u32 sCombKeyW0, sCombKeyW1, sCombKeyTwo = 0xFFFFFFFF; /* what the evaluation was made for */
@@ -212,6 +213,7 @@ typedef struct {
     u8 flip, clamp, depthcmp, zwrite;
     u8 bsrc, bdst; /* translucent list: PVR blend factors */
     u8 spec;       /* the offset colour is added */
+    u8 noTexA;     /* the texture's alpha is ignored (taken as opaque) */
 } HdrKey;
 static HdrKey sLastKey[L_COUNT];
 static int sLastKeyValid[L_COUNT];
@@ -243,6 +245,9 @@ static void emit_header(int list, const HdrKey *k) {
         cxt.txr.uv_flip = k->flip;
         cxt.txr.uv_clamp = k->clamp;
         cxt.gen.specular = k->spec;
+        if (k->noTexA) {
+            cxt.txr.alpha = PVR_TXRALPHA_DISABLE;
+        }
     } else {
         pvr_poly_cxt_col(&cxt, sListIds[list]);
     }
@@ -341,6 +346,19 @@ static void combiner_eval(void) {
         sCombEnv |= in[k] == 5 || (pos == 2 && in[k] == 12);
     }
     sCombSrc = sCombShade ? SRC_SHADE : sCombPrim ? SRC_PRIM : sCombEnv ? SRC_ENV : SRC_WHITE;
+    {
+        /* Alpha's inputs, a b c d: TEXEL0 and TEXEL1 are 1 and 2 in every position. The
+           second cycle reads the texels through COMBINED (0 in a, b, d) too */
+        const u32 al[8] = { (sCombW0 >> 12) & 7, (sCombW1 >> 12) & 7, (sCombW0 >> 9) & 7, (sCombW1 >> 9) & 7,
+                            (sCombW1 >> 21) & 7, (sCombW1 >> 3) & 7, (sCombW1 >> 18) & 7, sCombW1 & 7 };
+        int tex1 = 0, tex2 = 0;
+
+        for (k = 0; k < 4; k++) {
+            tex1 |= al[k] == 1 || al[k] == 2;
+            tex2 |= al[4 + k] == 1 || al[4 + k] == 2 || (k != 2 && al[4 + k] == 0 && tex1);
+        }
+        sCombTexA = two ? tex2 : tex1;
+    }
 }
 
 /* The combiner's colour for a vertex, evaluated: each cycle is (a - b) * c + d per channel
@@ -1020,6 +1038,9 @@ static void poly_setup(void) {
 
         if (tile_texture(tile, &tex, &sPoly.hk)) {
             sPoly.tile = tile;
+            /* The RDP's alpha is the combiner's: without a texel in it, the texture's alpha
+               (a cut-out's holes) has no part in it */
+            sPoly.hk.noTexA = !sCombTexA;
             sPoly.fs = shift_factor(tile->shifts);
             sPoly.ft = shift_factor(tile->shiftt);
             sPoly.os = tile->uls / 4.0f;

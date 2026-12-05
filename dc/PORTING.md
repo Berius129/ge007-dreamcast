@@ -355,7 +355,11 @@ Points to check:
   - the RDP render mode picks the list: `ZMODE_XLU` → translucent, `CVG_X_ALPHA` or alpha
     compare → punch-through, blended without depth writes → translucent, else opaque;
   - depth compares with `G_ZBUFFER` + `Z_CMP` and writes with `Z_UPD`;
-  - alpha from the colour source and the texture (`MODULATEALPHA`) outside the opaque list;
+  - alpha from the colour source and the texture (`MODULATEALPHA`) outside the opaque list,
+    the texture's alpha ignored (`PVR_TXRALPHA_DISABLE`) when the combiner's alpha reads no
+    texel. A destroyed crate (Train, demo 13) is `TEX_EDGE` (`CVG_X_ALPHA`: punch-through)
+    with alpha = shade + environment. Multiplied by its texture's alpha, the PowerVR cut all
+    of it, and only its lettering (an opaque decal) stayed, floating over the wall behind it;
   - `G_SETOTHERMODE_L/H` tracked.
 - **2D:**
   - `G_TEXRECT` (+ `G_RDPHALF_2` s/t, `G_RDPHALF_CONT` dsdx/dtdy) → a screen quad (copy mode:
