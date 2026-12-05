@@ -163,12 +163,18 @@ static int sCombShade = 1, sCombPrim, sCombEnv;
 static u32 sCombKey = 0xFFFFFFFF; /* what the evaluation was made for */
 static u32 sTris, sTrisDropped, sTrisCulled, sTrisClipped;
 /* Set once a depth-tested triangle is drawn this frame: what is drawn without the depth test
-   after it is an overlay (the first-person gun), drawn over what the RDP had drawn so far. The
-   PowerVR draws its opaque list before the punch-through and translucent ones, so an overlay
-   in the opaque list writes the nearest depth there (OVERLAY_Z) or the railings and glass
-   drawn before it on the N64 come out over it */
+   after it is an overlay (the first-person gun, the HUD), drawn over what the RDP had drawn so
+   far, each piece over the ones before it. The PowerVR draws its opaque list, then the
+   punch-through, then the translucent one (sorted by depth, with an equal-or-nearer test),
+   whatever the order they were sent in: so each overlay polygon gets a depth nearer than the
+   scene's and than the overlay drawn before it (overlay_z), written, and an equal-or-nearer
+   test. Else the railings and glass drawn before the gun came out over it, and the gun's
+   translucent wooden handguard under the black block it covers on the N64 */
 static int sDepthSeen;
+static float sOverlayZ;
 #define OVERLAY_Z Z_2D
+#define OVERLAY_STEP 0.125f
+
 static int sInited;
 static u32 sOtherL, sOtherH;
 
@@ -749,6 +755,14 @@ static void vert_lerp(Vert *out, const Vert *a, const Vert *b, float f) {
 /* A convex polygon of 3 to CLIP_MAX vertices, inside the clip planes: culled as the RSP culls
    its triangle (clipping does not change the winding), then drawn as one strip: p0 p1 pn-1 p2
    pn-2 ... (zigzag over a convex polygon) */
+/* The depth of the next overlay polygon (see sDepthSeen); its header compared and written */
+static float overlay_z(HdrKey *hk, int list) {
+    hk->depthcmp = PVR_DEPTHCMP_GEQUAL;
+    hk->zwrite = list != L_TR;
+    sOverlayZ += OVERLAY_STEP;
+    return sOverlayZ;
+}
+
 static void draw_poly(const Vert *const *v, int n) {
     pvr_vertex_t pv;
     DcTex tex;
@@ -756,6 +770,7 @@ static void draw_poly(const Vert *const *v, int n) {
     HdrKey hk;
     float fs = 1.0f, ft = 1.0f, os = 0.0f, ot = 0.0f, iw2 = 0.0f, ih2 = 0.0f;
     u32 base[CLIP_MAX], offset[CLIP_MAX];
+    float ovz = 0.0f; /* an overlay's depth (overlay_z) */
     const int decal = (sOtherL & RM_ZMODE_MASK) == RM_ZMODE_DEC;
     int k, list;
 
@@ -782,8 +797,8 @@ static void draw_poly(const Vert *const *v, int n) {
     hk.zwrite = list != L_TR && (sOtherL & RM_Z_UPD);
     if (hk.depthcmp != PVR_DEPTHCMP_ALWAYS) {
         sDepthSeen = 1;
-    } else if (sDepthSeen && list != L_TR) {
-        hk.zwrite = 1; /* an overlay: see sDepthSeen */
+    } else if (sDepthSeen) {
+        ovz = overlay_z(&hk, list);
     }
     hk.bsrc = (u8) sBlendSrc;
     hk.bdst = (u8) sBlendDst;
@@ -818,10 +833,7 @@ static void draw_poly(const Vert *const *v, int n) {
         pv.flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         pv.x = (p->x * iw * sVpScale[0] + sVpTrans[0]) * SCALE;
         pv.y = (-p->y * iw * sVpScale[1] + sVpTrans[1]) * SCALE;
-        pv.z = decal ? iw * DECAL_BIAS : iw;
-        if (hk.depthcmp == PVR_DEPTHCMP_ALWAYS && hk.zwrite && sDepthSeen) {
-            pv.z = OVERLAY_Z;
-        }
+        pv.z = ovz != 0.0f ? ovz : decal ? iw * DECAL_BIAS : iw;
         pv.u = tile != NULL ? (p->s * fs - os) * iw2 : 0.0f;
         pv.v = tile != NULL ? (p->t * ft - ot) * ih2 : 0.0f;
         pv.argb = base[k];
@@ -904,6 +916,7 @@ static void quad(float x0, float y0, float x1, float y1, const Tile *tile, float
     HdrKey hk;
     DcTex tex;
     pvr_vertex_t pv;
+    float z;
     int k;
 
     {
@@ -929,6 +942,7 @@ static void quad(float x0, float y0, float x1, float y1, const Tile *tile, float
     memset(&hk, 0, sizeof(hk));
     hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
     hk.zwrite = 0;
+    z = sDepthSeen ? overlay_z(&hk, list) : Z_2D;
     hk.bsrc = (u8) sBlendSrc;
     hk.bdst = (u8) sBlendDst;
     if (tile != NULL && !tile_texture(tile, &tex, &hk)) {
@@ -941,7 +955,7 @@ static void quad(float x0, float y0, float x1, float y1, const Tile *tile, float
         pv.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         pv.x = (right ? x1 : x0) * SCALE;
         pv.y = (bottom ? y1 : y0) * SCALE;
-        pv.z = Z_2D;
+        pv.z = z;
         pv.u = tile != NULL ? ((right ? s1 : s0) - tile->uls / 4.0f) / tex.w : 0.0f;
         pv.v = tile != NULL ? ((bottom ? t1 : t0) - tile->ult / 4.0f) / tex.h : 0.0f;
         pv.argb = list == L_OP ? (argb | 0xFF000000) : argb;
@@ -967,6 +981,7 @@ static void strip_flush(void) {
     DcTex tex;
     HdrKey hk;
     pvr_vertex_t pv;
+    float z;
     int list, k;
 
     if (sStrip.rows == 0) {
@@ -982,6 +997,7 @@ static void strip_flush(void) {
     key.stride = (u16) (sStrip.row_bytes * 8 / (sStrip.tile.siz == 3 ? 32u : (4u << sStrip.tile.siz)));
     memset(&hk, 0, sizeof(hk));
     hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
+    z = sDepthSeen ? overlay_z(&hk, list) : Z_2D;
     hk.bsrc = (u8) sBlendSrc;
     hk.bdst = (u8) sBlendDst;
     if (dc_tex_get(&key, &tex)) {
@@ -999,7 +1015,7 @@ static void strip_flush(void) {
         pv.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         pv.x = (right ? sStrip.x1 : sStrip.x0) * SCALE;
         pv.y = (sStrip.y0 + (bottom ? sStrip.rows : 0)) * SCALE;
-        pv.z = Z_2D;
+        pv.z = z;
         pv.u = hk.vram != NULL ? (right ? sStrip.s1 : sStrip.s0) / tex.w : 0.0f;
         pv.v = hk.vram != NULL ? (bottom ? (float) sStrip.rows : 0.0f) / tex.h : 0.0f;
         pv.argb = list == L_OP ? (argb | 0xFF000000) : argb;
@@ -1579,6 +1595,7 @@ void dc_gfx_run_task(OSTask *task) {
     sVpTrans[0] = 160.0f, sVpTrans[1] = 120.0f, sVpTrans[2] = 511.0f;
     sTris = sTrisDropped = sTrisCulled = sTrisClipped = 0;
     sDepthSeen = 0;
+    sOverlayZ = OVERLAY_Z;
     sTexOn = 0;
     sTexMisses = 0;
     memset(sTlutSrc, 0, sizeof(sTlutSrc));

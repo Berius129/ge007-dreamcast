@@ -507,9 +507,12 @@ Intro sequence and stability:
 - **Overlays and the PowerVR's list order:** the first-person gun is drawn last and without
   the depth test, over whatever the RDP had drawn. The PowerVR draws its opaque list before the
   punch-through and translucent ones, whatever the order they were sent in, so the railings
-  (punch-through) came out over the gun. What is drawn without the depth test after a
-  depth-tested triangle of the frame (an overlay) writes the nearest depth in the opaque list;
-  what comes before the world (the sky, backgrounds) still writes none.
+  (punch-through) came out over the gun; and the gun's own pieces are in different lists (the
+  KF7's wooden handguard is a translucent surface, drawn on the N64 over a black block it
+  hides, the receiver over it). What is drawn without the depth test after a depth-tested
+  triangle of the frame (an overlay: the gun, the HUD) gets a depth in front of the scene that
+  grows with the order it is drawn in, and an equal-or-nearer test: the N64's order, whatever
+  the list. What comes before the world (the sky, backgrounds) still writes none.
 - **RGBA4 and RGBA8 textures:** the RDP has no such texel formats and reads them as I4 and
   I8. The shadow under Bond in the gun barrel intro is one: `texSelect` looks for its texture
   in the global pool, the intro loaded it into its own, and the image entry's format (RGBA,
