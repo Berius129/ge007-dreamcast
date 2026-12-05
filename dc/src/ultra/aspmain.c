@@ -63,8 +63,13 @@ static inline s16 *d16(u32 addr) {
     return (s16 *) &sDmem[addr & DMEM_MASK & ~1u];
 }
 
+/* Saturated to s16: one unsigned compare, the branch taken only when out of range (GCC's
+   two compares took a branch on the usual path, twice) */
 static inline s16 sat16(s32 v) {
-    return v > 32767 ? 32767 : v < -32768 ? -32768 : (s16) v;
+    if (__builtin_expect((u32) (v + 32768) > 65535u, 0)) {
+        v = (v >> 31) ^ 32767;
+    }
+    return (s16) v;
 }
 
 static void *dram(u32 addr) {
@@ -121,13 +126,23 @@ static __attribute__((noinline)) void adpcm(u32 flags, u32 state_addr) {
                 x[j] = (s32) ((s8) b >> 4) << shift;
                 x[j + 1] = (s32) ((s8) (b << 4) >> 4) << shift;
             }
-            for (j = 0; j < 8; j++) {
-                s32 acc = older[j] * p2 + newer[j] * p1 + (x[j] << 11);
+            {
+                s32 y[8];
+                u32 range = 0;
 
-                for (k = 0; k < j; k++) {
-                    acc += newer[j - k - 1] * x[k];
+                for (j = 0; j < 8; j++) {
+                    s32 acc = older[j] * p2 + newer[j] * p1 + (x[j] << 11);
+
+                    for (k = 0; k < j; k++) {
+                        acc += newer[j - k - 1] * x[k];
+                    }
+                    y[j] = acc >> 11;
+                    range |= (u32) (y[j] + 32768);
                 }
-                out[j] = sat16(acc >> 11);
+                /* the range of all 8 checked at once */
+                for (j = 0; j < 8; j++) {
+                    out[j] = __builtin_expect(range > 65535u, 0) ? sat16(y[j]) : (s16) y[j];
+                }
             }
             p2 = out[6], p1 = out[7];
             out += 8;
@@ -143,6 +158,22 @@ typedef struct {
     s16 hist[4];
     u32 frac; /* 0.16 */
 } ResState;
+
+/* a[0..3] . b[0..3] with the SH-4's multiply-accumulate from memory */
+static inline s32 dot4(const s16 *a, const s16 *b) {
+    s32 r;
+
+    __asm__("clrmac\n\t"
+            "mac.w @%1+,@%2+\n\t"
+            "mac.w @%1+,@%2+\n\t"
+            "mac.w @%1+,@%2+\n\t"
+            "mac.w @%1+,@%2+\n\t"
+            "sts macl,%0"
+            : "=r"(r), "+r"(a), "+r"(b)
+            : "m"(*(const s16(*)[4]) a), "m"(*(const s16(*)[4]) b)
+            : "macl", "mach");
+    return r;
+}
 
 #define PHASES 256
 static s16 sCubic[PHASES][4]; /* 2.14 */
@@ -186,11 +217,23 @@ static __attribute__((noinline)) void resample(u32 flags, u32 pitch, u32 state_a
     if (need > 4) {
         memcpy(buf + 4, in, (need - 4) * 2); /* the output may overlap the input */
     }
-    for (i = 0; i < n; i++) {
-        const s16 *s = &buf[pos >> 16];
-        const s16 *c = sCubic[(pos >> 8) & (PHASES - 1)];
+    for (i = 0; i + 4 <= n; i += 4) {
+        /* 4 at a time, their range checked at once */
+        const s32 a = dot4(&buf[pos >> 16], sCubic[(pos >> 8) & (PHASES - 1)]) >> 14;
+        const s32 b = dot4(&buf[(pos + step) >> 16], sCubic[((pos + step) >> 8) & (PHASES - 1)]) >> 14;
+        const s32 c = dot4(&buf[(pos + 2 * step) >> 16], sCubic[((pos + 2 * step) >> 8) & (PHASES - 1)]) >> 14;
+        const s32 d = dot4(&buf[(pos + 3 * step) >> 16], sCubic[((pos + 3 * step) >> 8) & (PHASES - 1)]) >> 14;
 
-        out[i] = sat16((s[0] * c[0] + s[1] * c[1] + s[2] * c[2] + s[3] * c[3]) >> 14);
+        if (__builtin_expect(((u32) (a + 32768) | (u32) (b + 32768) | (u32) (c + 32768) | (u32) (d + 32768)) > 65535u,
+                             0)) {
+            out[i] = sat16(a), out[i + 1] = sat16(b), out[i + 2] = sat16(c), out[i + 3] = sat16(d);
+        } else {
+            out[i] = (s16) a, out[i + 1] = (s16) b, out[i + 2] = (s16) c, out[i + 3] = (s16) d;
+        }
+        pos += 4 * step;
+    }
+    for (; i < n; i++) {
+        out[i] = sat16(dot4(&buf[pos >> 16], sCubic[(pos >> 8) & (PHASES - 1)]) >> 14);
         pos += step;
     }
     memcpy(st->hist, &buf[pos >> 16], 8);
@@ -205,21 +248,51 @@ typedef struct {
     s16 dry, wet;
 } EnvState;
 
-/* One output of the envelope mixer: out += in * gain (1.15), saturated */
-static inline void mix_into(s16 *out, const s16 *in, s32 gain, s32 n) {
-    s32 j;
+/* out += in * gain (1.15), saturated. 4 samples at a time, their range checked at once
+   (saturation is rare: the slow path then does them one by one). The buffers never overlap
+   (restrict: the loads need not wait for the stores) */
+static inline void mix_into(s16 *__restrict out, const s16 *__restrict in, s32 gain, s32 n) {
+    const s16 g = (s16) gain;
+    s32 j = 0;
 
-    for (j = 0; j < n; j++) {
-        out[j] = sat16(out[j] + ((in[j] * gain) >> 15));
+    for (; j + 4 <= n; j += 4) {
+        const s32 a = out[j] + ((in[j] * g) >> 15), b = out[j + 1] + ((in[j + 1] * g) >> 15);
+        const s32 c = out[j + 2] + ((in[j + 2] * g) >> 15), d = out[j + 3] + ((in[j + 3] * g) >> 15);
+
+        if (__builtin_expect(((u32) (a + 32768) | (u32) (b + 32768) | (u32) (c + 32768) | (u32) (d + 32768)) > 65535u,
+                             0)) {
+            out[j] = sat16(a), out[j + 1] = sat16(b), out[j + 2] = sat16(c), out[j + 3] = sat16(d);
+        } else {
+            out[j] = (s16) a, out[j + 1] = (s16) b, out[j + 2] = (s16) c, out[j + 3] = (s16) d;
+        }
+    }
+    for (; j < n; j++) {
+        out[j] = sat16(out[j] + ((in[j] * g) >> 15));
+    }
+}
+
+/* n samples into the envelope mixer's four outputs at the volumes gl, gr: the gains
+   (volume * dry or wet amount) worked out once, the outputs they leave unchanged skipped (no
+   effects send, a side panned away, silence) */
+static inline void env_mix(s16 *dl, s16 *dr, s16 *wl, s16 *wr, const s16 *in, s32 gl, s32 gr, s32 dry, s32 wet,
+                           s32 n) {
+    const s32 g[4] = { (gl * dry) >> 15, (gr * dry) >> 15, (gl * wet) >> 15, (gr * wet) >> 15 };
+    s16 *const out[4] = { dl, dr, wl, wr };
+    int k;
+
+    for (k = 0; k < 4; k++) {
+        if (g[k] != 0 && out[k] != NULL) {
+            mix_into(out[k], in, g[k], n);
+        }
     }
 }
 
 static __attribute__((noinline)) void envmixer(u32 flags, u32 state_addr) {
     EnvState *st = dram(state_addr);
     const s16 *in = d16(A.in);
-    s16 *dl = d16(A.out), *dr = d16(A.dryRight), *wl = d16(A.wetLeft), *wr = d16(A.wetRight);
+    s16 *dl = d16(A.out), *dr = d16(A.dryRight);
+    s16 *wl = (flags & F_AUX) ? d16(A.wetLeft) : NULL, *wr = (flags & F_AUX) ? d16(A.wetRight) : NULL;
     const s32 n = A.count >> 1;
-    const int aux = (flags & F_AUX) != 0;
     s32 vol[2], target[2], rate[2], dry, wet, i, k;
 
     if (flags & F_INIT) {
@@ -234,36 +307,22 @@ static __attribute__((noinline)) void envmixer(u32 flags, u32 state_addr) {
         vol[k] = st->vol[k], target[k] = st->target[k], rate[k] = st->rate[k];
     }
     dry = st->dry, wet = st->wet;
-    /* 8 samples at a time, as the microcode: the volumes step once a block, the four gains
-       (volume * dry or wet amount) are worked out once, and the outputs they leave
-       unchanged are skipped (no effects send, a side panned away, silence) */
+    /* While a volume ramps, 8 samples at a time as the microcode (the volumes step once a
+       block); once neither changes any more (at its target, or no rate), the rest at once */
     for (i = 0; i < n; i += 8) {
-        const s32 m = n - i < 8 ? n - i : 8;
-        s32 gl, gr;
-
+        if ((vol[0] == target[0] || rate[0] == 0) && (vol[1] == target[1] || rate[1] == 0)) {
+            env_mix(dl + i, dr + i, wl ? wl + i : NULL, wr ? wr + i : NULL, in + i, vol[0] >> 16, vol[1] >> 16,
+                    dry, wet, n - i);
+            break;
+        }
         for (k = 0; k < 2; k++) {
             /* in 64 bits: a rate of 0x7FFFFFFF (env.c's "at once") would overflow */
             const int64_t v = (int64_t) vol[k] + rate[k];
 
             vol[k] = (rate[k] > 0 && v > target[k]) || (rate[k] < 0 && v < target[k]) ? target[k] : (s32) v;
         }
-        gl = vol[0] >> 16, gr = vol[1] >> 16;
-        if (dry != 0) {
-            if (gl != 0) {
-                mix_into(dl + i, in + i, (gl * dry) >> 15, m);
-            }
-            if (gr != 0) {
-                mix_into(dr + i, in + i, (gr * dry) >> 15, m);
-            }
-        }
-        if (aux && wet != 0) {
-            if (gl != 0) {
-                mix_into(wl + i, in + i, (gl * wet) >> 15, m);
-            }
-            if (gr != 0) {
-                mix_into(wr + i, in + i, (gr * wet) >> 15, m);
-            }
-        }
+        env_mix(dl + i, dr + i, wl ? wl + i : NULL, wr ? wr + i : NULL, in + i, vol[0] >> 16, vol[1] >> 16, dry,
+                wet, n - i < 8 ? n - i : 8);
     }
     st->vol[0] = vol[0], st->vol[1] = vol[1];
 }
@@ -284,24 +343,26 @@ static __attribute__((noinline)) void polef(u32 flags, s16 gain, u32 state_addr)
     } else {
         y2 = st[0], y1 = st[1];
     }
-    for (i = 0; i < n; i++) {
-        const s32 y = sat16((gain * in[i] + a1 * y1 + a2 * y2) >> 14);
+    if (a2 == 0) {
+        /* one pole: init_lpfilter's (the first half of its table is zero) */
+        for (i = 0; i < n; i++) {
+            y2 = y1;
+            y1 = sat16((gain * in[i] + a1 * y1) >> 14);
+            out[i] = (s16) y1;
+        }
+    } else {
+        for (i = 0; i < n; i++) {
+            const s32 y = sat16((gain * in[i] + a1 * y1 + a2 * y2) >> 14);
 
-        out[i] = (s16) y;
-        y2 = y1, y1 = y;
+            out[i] = (s16) y;
+            y2 = y1, y1 = y;
+        }
     }
     st[0] = (s16) y2, st[1] = (s16) y1;
 }
 
 static __attribute__((noinline)) void mixer(s16 gain, u32 from, u32 to) {
-    const s16 *in = d16(from);
-    s16 *out = d16(to);
-    const s32 n = A.count >> 1;
-    s32 i;
-
-    for (i = 0; i < n; i++) {
-        out[i] = sat16(out[i] + ((in[i] * gain) >> 15));
-    }
+    mix_into(d16(to), d16(from), gain, A.count >> 1);
 }
 
 static __attribute__((noinline)) void interleave(u32 left, u32 right) {
@@ -316,6 +377,34 @@ static __attribute__((noinline)) void interleave(u32 left, u32 right) {
     }
 }
 
+#if DC_AUDIO_LOG
+/* debug: time per command type, reported every 30 tasks (a second) as microseconds a task */
+static uint64_t sCmdNs[16];
+static u32 sCmdN[16], sTasks;
+
+static void report(void) {
+    static const char *const names[16] = { "noop", "adpcm", "clear", "envmix", "load", "resamp", "save",
+                                           "seg", "setbuf", "setvol", "move", "loadadpcm", "mix",
+                                           "inter", "polef", "setloop" };
+    uint64_t total = 0;
+    int k;
+
+    for (k = 0; k < 16; k++) {
+        total += sCmdNs[k];
+    }
+    dc_log("asp: %u us a task:", (unsigned int) (total / 1000 / sTasks));
+    for (k = 0; k < 16; k++) {
+        if (sCmdNs[k] / 1000 / sTasks >= 10) {
+            dc_log(" %s %u (%u)", names[k], (unsigned int) (sCmdNs[k] / 1000 / sTasks), (unsigned int) (sCmdN[k] / sTasks));
+        }
+    }
+    dc_log("\n");
+    memset(sCmdNs, 0, sizeof(sCmdNs));
+    memset(sCmdN, 0, sizeof(sCmdN));
+    sTasks = 0;
+}
+#endif
+
 void dc_audio_run_task(OSTask *task) {
     const u32 *w = (const u32 *) task->t.data_ptr;
     const u32 n = task->t.data_size / 8;
@@ -329,6 +418,9 @@ void dc_audio_run_task(OSTask *task) {
     for (i = 0; i < n; i++, w += 2) {
         const u32 w0 = w[0], w1 = w[1];
         const u32 flags = (w0 >> 16) & 0xFF;
+#if DC_AUDIO_LOG
+        const uint64_t t0 = timer_ns_gettime64();
+#endif
 
         switch (w0 >> 24) {
             case A_SPNOOP:
@@ -408,5 +500,14 @@ void dc_audio_run_task(OSTask *task) {
                 break;
             }
         }
+#if DC_AUDIO_LOG
+        sCmdNs[w0 >> 24 & 15] += timer_ns_gettime64() - t0;
+        sCmdN[w0 >> 24 & 15]++;
+#endif
     }
+#if DC_AUDIO_LOG
+    if (++sTasks == 30) {
+        report();
+    }
+#endif
 }

@@ -745,11 +745,24 @@ What it found, and what was done:
   low and shrinks when it fills. A clock of its own instead lost the time of every late
   audio frame while the AICA played on, and the ring drained. About 100 ms from the game to
   the speaker.
-- **Cost:** 8-20% of the CPU (the envelope mixer, the reverb's mixes, the resampler, ADPCM),
-  the microcode built with `-O3` and unrolled loops. The envelope mixer works 8 samples at a
-  time with its four gains worked out once and skips the outputs they leave unchanged.
+- **Cost:** about 12% of the CPU in demo 0 (8-20% by scene), the microcode built with `-O3`
+  and unrolled loops. Per audio task (a 33 ms frame, title music), 6.1 ms before the
+  optimisations below and 4.5 ms after:
+  - the saturation to s16 is one unsigned compare; in the mixes, the resampler and ADPCM
+    the range of 4 (8) results is checked at once and the slow path taken only when one is
+    out of range (GCC's two compares a sample took a branch on the usual path, twice);
+  - the buffers are `restrict`: one sample's loads need not wait for the last one's store;
+  - the envelope mixer works 8 samples at a time only while a volume ramps, then the rest of
+    the call at once, its four gains worked out once and the outputs they leave unchanged
+    skipped;
+  - the resampler's 4 taps are `mac.w` (multiply-accumulate from memory);
+  - the pole filter has one pole (the table's first half is zero): one multiply less.
+  What is left (per task): the reverb's mixes 1.0 ms (95 a task: Rare's reverb sections),
+  the envelope mixer 0.9 ms, ADPCM 0.8 ms, the resampler 0.75 ms, the pole filter 0.4 ms,
+  the reverb's delay line loads and saves 0.4 ms.
 - `DC_CFLAGS=-DDC_AUDIO_LOG=1`: every 30 buffers, the output's peak, the clipped samples and
-  what is queued.
+  what is queued (`ai:`); every 30 tasks, the microseconds a task by command type, and how
+  many (`asp:`; the clock's own reads add about 0.4 us a command).
 
 ### Screenshots
 
