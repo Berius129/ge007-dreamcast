@@ -29,6 +29,11 @@ static struct {
 static u8 sChunkData[CHUNKS][CHUNK_SECTORS * 2048] __attribute__((aligned(32)));
 static u32 sChunkClock;
 
+/* A range of the ROM kept in RAM: the sound banks' samples, which the audio library DMAs a
+   few hundred bytes at a time, all over them, every audio frame */
+static u8 *sResident;
+static u32 sResidentStart, sResidentEnd;
+
 /* 2: a file */
 static file_t sRomFile = -1;
 
@@ -150,6 +155,10 @@ void dc_rom_read(void *dst, u32 offset, u32 size) {
     u8 *out = dst;
 
     offset &= 0x0FFFFFFF;
+    if (sResident != NULL && offset >= sResidentStart && offset + size <= sResidentEnd) {
+        memcpy(dst, sResident + (offset - sResidentStart), size);
+        return;
+    }
     if ((!sRomOnGd && sRomFile < 0) || offset >= sRomSize) {
         memset(dst, 0, size);
         return;
@@ -176,6 +185,34 @@ void dc_rom_read(void *dst, u32 offset, u32 size) {
         fs_read(sRomFile, out, size);
     }
     mutex_unlock(&sRomLock);
+}
+
+void dc_rom_preload(u32 start, u32 end) {
+    u8 *mem = memalign(32, end - start);
+
+    if (mem == NULL) {
+        dc_log("ROM: no room for %u bytes at %08x\n", (unsigned int) (end - start), (unsigned int) start);
+        return;
+    }
+    dc_rom_read(mem, start, end - start);
+    sResident = mem, sResidentStart = start, sResidentEnd = end;
+    dc_log("ROM: %08x-%08x in RAM\n", (unsigned int) start, (unsigned int) end);
+}
+
+/* 16-bit samples, big-endian in the ROM, made native in the resident range */
+void dc_rom_swap16(u32 offset, u32 size) {
+    u32 k;
+
+    offset &= 0x0FFFFFFF;
+    if (sResident == NULL || offset < sResidentStart || offset + size > sResidentEnd) {
+        dc_log("ROM: 16-bit samples at %08x not resident\n", (unsigned int) offset);
+        return;
+    }
+    for (k = 0; k + 1 < size; k += 2) {
+        u8 *p = sResident + (offset - sResidentStart) + k, t = p[0];
+
+        p[0] = p[1], p[1] = t;
+    }
 }
 
 void osCreatePiManager(OSPri pri, OSMesgQueue *cmdQ, OSMesg *cmdBuf, s32 cmdMsgCnt) {

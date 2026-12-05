@@ -8,7 +8,11 @@
 #include "dc_ultra.h"
 
 void osInitialize(void) {
+    extern char _sfxtblSegmentRomStart[], _instrumentstblSegmentRomEnd[];
+
     dc_rom_open();
+    /* the sound effects' and the instruments' samples (with the instruments' bank between) */
+    dc_rom_preload((u32) _sfxtblSegmentRomStart, (u32) _instrumentstblSegmentRomEnd);
 }
 
 u32 osVirtualToPhysical(void *addr) {
@@ -46,7 +50,8 @@ u32 __osGetTLBHi(s32 index) {
 }
 
 /* ---- RSP / RDP: a task is "done" at once. Drawing the graphics task's display list is
-   phase 3; the audio task's command list is empty (audio.c). ---- */
+   dc_gfx.c draws the graphics task's display list, aspmain.c runs the audio task's command
+   list. ---- */
 
 void osSpTaskLoad(OSTask *task) {
     (void) task;
@@ -64,6 +69,8 @@ void osSpTaskStartGo(OSTask *task) {
         extern void dc_gfx_run_task(OSTask *task);
 
         dc_gfx_run_task(task);
+    } else if (task != NULL && task->t.type == M_AUDTASK) {
+        dc_audio_run_task(task);
     }
     dc_post_event(OS_EVENT_SP);
     if (task != NULL && task->t.type == M_GFXTASK) {

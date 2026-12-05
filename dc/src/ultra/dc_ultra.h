@@ -18,6 +18,9 @@
 /* The cartridge ROM: the user's .z64 on the disc (big-endian, as dumped) */
 int dc_rom_open(void);
 void dc_rom_read(void *dst, u32 offset, u32 size);
+void dc_rom_preload(u32 start, u32 end);
+void dc_rom_swap16(u32 offset, u32 size);
+void dc_audio_run_task(OSTask *task);
 u32 dc_rom_size(void);
 
 /* An OS_EVENT_* happened: its registered message goes to its queue (osSetEventMesg) */

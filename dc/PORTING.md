@@ -94,7 +94,8 @@ from `__BYTE_ORDER__`: little-endian.
 | `vi.c` | the retrace message from the Dreamcast's vblank (interrupt → semaphore → thread, sending blocks); frame buffers only recorded |
 | `cont.c` | pads through maple (provisional mapping in the file); EEPROM 4 Kbit in RAM (VMU later); no Controller Pak |
 | (gu) | not the port's own: libultra's `src/libultra/gu` sources (`align.c`, `rotate.c`, `scale.c`, `translate.c`, `perspective.c`, `ortho.c`, `lookat.c`, `lookatref.c`, `normalize.c`, `mtxutil.c`) compiled as they are, so every matrix gets the N64's float operations, in the N64's order, through the game's `sinf`/`cosf`. `mtxutil.c` writes `Mtx` as native words (16.16, integer halves then fractions), as the port's own `gu.c` did. That `gu.c` is gone: its `guAlignF` took the length of x and z before normalising the direction, so a thrown grenade's matrix came out huge |
-| `audio.c` | the audio library silent (no voices, no events), with a real heap and link lists; AI with no output |
+| `audio.c` | `alBnkfNew` (the banks made native); the AI: the output buffers to an AICA stream (see Sound) |
+| `aspmain.c` | the RSP's audio microcode: the audio task's command list run in C (see Sound) |
 | `misc.c` | caches and TLB do nothing; RSP/RDP tasks "done" at once (SP/DP events); FPU control register; crash handler internals |
 
 Compiled by `dc/shim_cc.sh` (KOS/newlib headers first, the decomp's after; libultra's
@@ -173,7 +174,9 @@ prints the debug output (KOS's `printf`). Flycast now and then fails while start
 - **The music sequence table** (`music.c`): its count and entries, after each read.
 - **The sound banks** (`.ctl`): `alBnkfNew` relocates the offsets as libultra's does and
   converts the whole tree once each: banks, instruments, sounds, envelopes, wave tables,
-  ADPCM loops and books, raw loops.
+  ADPCM loops and books, raw loops (and a raw wave's 16-bit samples, in the RAM copy).
+- **A compact MIDI sequence's header** (`cseq.c`, a fixup): its track offsets and division
+  are read from the file in place, byte-swapped.
 
 ### The crashes, and what caused them
 
@@ -712,6 +715,41 @@ What it found, and what was done:
   came in between: a mesh's triangles share it. 5-9% off the heaviest display lists.
 - **Result** (demo 0): gameplay and menus ~17 ms a frame (58-60 fps; 20-24 ms before), the
   opening flyover 25-50 ms (45-63 ms before), its display list 28-32 ms at the heaviest.
+
+## Sound
+
+- **The library:** the decomp's audio library (`src/libultra/audio`, all but `bnkf.c`) and
+  Rare's parts (`src/libultrare/audio`: the envelope mixer, the reverb, the effects setup)
+  compiled as they are: the synthesizer, the compact sequence player, the event queue.
+- **The microcode** (`dc/src/ultra/aspmain.c`): the audio task's Acmd list (ABI 1) run in C
+  over a DMEM of its own: ADPCM, resampling, the envelope mixer, mixing, the pole filter,
+  interleaving, loads and saves. DRAM addresses are the pointers themselves or `K0_TO_PHYS`'s
+  (`0x0C...`). The states kept between frames are in a layout of its own, but the ADPCM
+  loop state comes from the bank, native.
+  - Rare's envelope mixer ramps linearly (`env.c`'s `_getRate`: a 16.16 step per 8 samples),
+    not exponentially as libultra's. A rate of `0x7FFFFFFF` means "at once": the step is
+    added in 64 bits, or the volume wrapped negative and the output clipped.
+  - The resampler interpolates with a cubic (Catmull-Rom, a table of 256 phases) instead
+    of the microcode's filter table.
+- **The task runs on the audio thread** (`audi.c`, a fixup): at once, with the reply the
+  scheduler sends when a task is done. Through the scheduler it waited for the graphics
+  task, run on the scheduler's thread (up to 25 ms a frame in the mission intros): the audio
+  thread made 20 buffers a second, not 30.
+- **The samples** (the effects' and the instruments' `.tbl`, 1.2 MB) are read from the disc
+  once at start (`dc_rom_preload`): the library DMAs a few hundred bytes at a time from all
+  over them every audio frame.
+- **The AI** (`dc/src/ultra/audio.c`): each buffer goes to a ring that a KOS stream (an AICA
+  channel per side, 1024 frames) reads from a thread of its own. `osAiGetLength` reports
+  what is queued (the ring and what the AICA still holds) beyond 1536 frames and the buffer
+  just given, so the game's next buffer (`audi.c` sizes it by that) grows when the ring runs
+  low and shrinks when it fills. A clock of its own instead lost the time of every late
+  audio frame while the AICA played on, and the ring drained. About 100 ms from the game to
+  the speaker.
+- **Cost:** 8-20% of the CPU (the envelope mixer, the reverb's mixes, the resampler, ADPCM),
+  the microcode built with `-O3` and unrolled loops. The envelope mixer works 8 samples at a
+  time with its four gains worked out once and skips the outputs they leave unchanged.
+- `DC_CFLAGS=-DDC_AUDIO_LOG=1`: every 30 buffers, the output's peak, the clipped samples and
+  what is queued.
 
 ### Screenshots
 

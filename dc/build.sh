@@ -12,9 +12,10 @@ mkdir -p "$OBJ" "$OUT"
 python3 "$ROOT/dc/tools/gen_romsyms.py" "$ROOT/ge007" "$OUT/romsyms.ld"
 
 # 2. The game: src, src/game, src/inflate, the assets in C, libultra's printf core, its
-#    double precision sinf/cosf (fsin/fcos: the game's own sinf/cosf are in dc/src/dc_math.c)
-#    and its matrix helpers (gu: the same float operations as on the N64; the AI and demo
-#    playback depend on their last bits)
+#    double precision sinf/cosf (fsin/fcos: the game's own sinf/cosf are in dc/src/dc_math.c),
+#    its matrix helpers (gu: the same float operations as on the N64; the AI and demo
+#    playback depend on their last bits) and its audio library with Rare's parts (all but
+#    bnkf.c: dc/src/ultra/audio.c's alBnkfNew also makes the banks native)
 (cd "$ROOT/ge007" && "$ROOT/dc/trial_compile.sh" src/*.c src/game/*.c src/inflate/*.c \
     assets/oddtextures.c assets/animationtable_data.c assets/animationtable_entries.c \
     assets/font_dl.c assets/font_chardataj.c assets/font_chardatae.c assets/rarewarelogo.c \
@@ -23,7 +24,8 @@ python3 "$ROOT/dc/tools/gen_romsyms.py" "$ROOT/ge007" "$OUT/romsyms.ld"
     src/libultra/gu/align.c src/libultra/gu/rotate.c src/libultra/gu/scale.c \
     src/libultra/gu/translate.c src/libultra/gu/perspective.c src/libultra/gu/ortho.c \
     src/libultra/gu/lookat.c src/libultra/gu/lookatref.c src/libultra/gu/normalize.c \
-    src/libultra/gu/mtxutil.c) > "$OUT/compile.log"
+    src/libultra/gu/mtxutil.c $(ls src/libultra/audio/*.c | grep -v /bnkf.c) \
+    src/libultrare/audio/*.c) > "$OUT/compile.log"
 grep -E "^ok=" "$OUT/compile.log"
 if ! grep -q " bad=0" "$OUT/compile.log"; then
     echo "Game files failed to compile: see $OUT/compile.log and $OBJ/*.err" >&2

@@ -1,77 +1,12 @@
 /*
- * ge007-dreamcast: the N64 audio library (al*) the game calls, silent for now: the
- * synthesizer and sequence player do nothing and allocate no voices. The audio heap is real
- * (the game allocates from it), as are the linked-list helpers. Music and effects on the
- * AICA are phase 5.
+ * ge007-dreamcast: what the N64 audio library needs from the port. The library itself is the
+ * decomp's (libultra's synthesizer, sequence and event code, Rare's envelope mixer and
+ * reverb), its RSP command lists run by dc/src/ultra/aspmain.c. Here:
+ *  - alBnkfNew: the sound banks made native (libultra's bnkf.c only relocates);
+ *  - the AI: the output buffers to the AICA.
  */
 #include "dc_ultra.h"
-#include <math.h>
-
-ALGlobals *alGlobals;
-
-void alHeapInit(ALHeap *hp, u8 *base, s32 len) {
-    hp->base = base;
-    hp->cur = base;
-    hp->len = len;
-    hp->count = 0;
-    memset(base, 0, len);
-}
-
-/* num * size bytes, 16-aligned, from the heap; NULL when it is full */
-void *alHeapDBAlloc(u8 *file, s32 line, ALHeap *hp, s32 num, s32 size) {
-    const s32 bytes = (num * size + 15) & ~15;
-    u8 *p = hp->cur;
-
-    (void) file;
-    (void) line;
-    if (p + bytes > hp->base + hp->len) {
-        dc_log("alHeapDBAlloc: %d bytes, heap full\n", (int) bytes);
-        return NULL;
-    }
-    hp->cur += bytes;
-    hp->count++;
-    return p;
-}
-
-void alLink(ALLink *element, ALLink *after) {
-    element->next = after->next;
-    element->prev = after;
-    if (after->next != NULL) {
-        after->next->prev = element;
-    }
-    after->next = element;
-}
-
-void alUnlink(ALLink *element) {
-    if (element->next != NULL) {
-        element->next->prev = element->prev;
-    }
-    if (element->prev != NULL) {
-        element->prev->next = element->next;
-    }
-}
-
-f32 alCents2Ratio(s32 cents) {
-    return powf(2.0f, (f32) cents / 1200.0f);
-}
-
-void alInit(ALGlobals *glob, ALSynConfig *c) {
-    (void) c;
-    alGlobals = glob;
-}
-
-void alClose(ALGlobals *glob) {
-    (void) glob;
-    alGlobals = NULL;
-}
-
-/* No commands: the RSP audio task gets an empty list */
-Acmd *alAudioFrame(Acmd *cmdList, s32 *cmdLen, s16 *outBuf, s32 outLen) {
-    (void) outBuf;
-    (void) outLen;
-    *cmdLen = 0;
-    return cmdList;
-}
+#include <dc/sound/stream.h>
 
 /* ---- Sound banks (.ctl): libultra's alBnkfNew turns the file's offsets into pointers; here
    it also makes the big-endian data native. Envelopes, key maps and the like can be shared
@@ -149,6 +84,7 @@ static void fix_wavetable(ALWaveTable *w, ALBankFile *f, u8 *table) {
     } else if (w->type == AL_RAW16_WAVE) {
         ALRawLoop *loop;
 
+        dc_rom_swap16((u32) w->base, (u32) w->len); /* the samples, for the microcode */
         RELOC(w->waveInfo.rawWave.loop, f);
         loop = w->waveInfo.rawWave.loop;
         if (loop != NULL && !seen(loop)) {
@@ -219,127 +155,149 @@ void alBnkfNew(ALBankFile *f, u8 *table) {
     }
 }
 
-/* Events never come due */
-void alEvtqNew(ALEventQueue *evtq, ALEventListItem *items, s32 itemCount) {
-    (void) items;
-    (void) itemCount;
-    memset(evtq, 0, sizeof(*evtq));
+
+/* ---- The AI. The game sends a buffer of stereo s16 each audio frame (two fields: about 735
+   samples at 22050 Hz) and sizes the next one by osAiGetLength, what is left to play before
+   it (the N64's AI holds two buffers: the one playing and the next; audi.c keeps the one
+   playing nearly done when it queues the next).
+   The samples go to a ring buffer, which a KOS stream (an AICA channel per side) reads from
+   a thread of its own. What is left to play is that ring plus what the AICA still holds of
+   its own buffer (full after each read, then playing down): osAiGetLength reports what of
+   it lies beyond TARGET_FRAMES and the buffer just given, so the game's buffers grow when
+   the ring runs low and shrink when it fills. Past MAX_FRAMES buffered the oldest are
+   dropped; with none, the stream gets silence. ---- */
+
+#define RING_FRAMES 8192   /* stereo frames; a power of two */
+#define TARGET_FRAMES 1536 /* kept queued: about 70 ms, the AICA's buffer on top */
+#define MAX_FRAMES 4096
+#define STREAM_FRAMES 1024 /* the AICA's buffer */
+
+static s16 sRing[RING_FRAMES * 2] __attribute__((aligned(32)));
+static volatile u32 sRingW, sRingR; /* frames written, read */
+static s16 sOut[8192] __attribute__((aligned(32)));
+static snd_stream_hnd_t sStream = SND_STREAM_INVALID;
+static volatile int sStreamOn;
+static volatile u64 sReadUs; /* when the stream last read */
+static u32 sFreq = 22050;
+static u32 sLastFrames; /* the last buffer's length */
+
+static void *stream_data(snd_stream_hnd_t hnd, int bytes, int *got) {
+    u32 frames = (u32) bytes / 4, avail, k;
+    int old;
+
+    (void) hnd;
+    if (frames > sizeof(sOut) / 4) {
+        frames = sizeof(sOut) / 4;
+    }
+    old = irq_disable();
+    avail = sRingW - sRingR;
+    if (avail > frames) {
+        avail = frames;
+    }
+    for (k = 0; k < avail; k++) {
+        const u32 at = ((sRingR + k) & (RING_FRAMES - 1)) * 2;
+
+        sOut[2 * k] = sRing[at];
+        sOut[2 * k + 1] = sRing[at + 1];
+    }
+    sRingR += avail;
+    sReadUs = timer_us_gettime64();
+    irq_restore(old);
+    memset(&sOut[2 * avail], 0, (frames - avail) * 4);
+    *got = (int) frames * 4;
+    return sOut;
 }
 
-ALMicroTime alEvtqNextEvent(ALEventQueue *evtq, ALEvent *evt) {
-    (void) evtq;
-    (void) evt;
-    return 0x7FFFFFFF;
+static void *stream_thread(void *arg) {
+    (void) arg;
+    for (;;) {
+        if (sStreamOn) {
+            snd_stream_poll(sStream);
+        }
+        thd_sleep(5);
+    }
+    return NULL;
 }
 
-void alEvtqPostEvent(ALEventQueue *evtq, ALEvent *evt, ALMicroTime delta) {
-    (void) evtq;
-    (void) evt;
-    (void) delta;
+/* Frames queued to play: the ring, and what the AICA has left of its buffer */
+static u32 queued(void) {
+    const u64 now = timer_us_gettime64();
+    const u32 played = (u32) ((now - sReadUs) * sFreq / 1000000u);
+
+    return (sRingW - sRingR) + (sStreamOn && played < STREAM_FRAMES ? STREAM_FRAMES - played : 0);
 }
 
-void alSynAddPlayer(ALSynth *s, ALPlayer *client) {
-    (void) s;
-    (void) client;
-}
-
-s32 alSynAllocVoice(ALSynth *s, ALVoice *v, ALVoiceConfig *vc) {
-    (void) s;
-    (void) v;
-    (void) vc;
-    return 0; /* no voice */
-}
-
-void alSynFreeVoice(ALSynth *s, ALVoice *voice) {
-    (void) s;
-    (void) voice;
-}
-
-void alSynStartVoice(ALSynth *s, ALVoice *voice, ALWaveTable *w) {
-    (void) s;
-    (void) voice;
-    (void) w;
-}
-
-void alSynStopVoice(ALSynth *s, ALVoice *voice) {
-    (void) s;
-    (void) voice;
-}
-
-void alSynSetVol(ALSynth *s, ALVoice *v, s16 vol, ALMicroTime delta) {
-    (void) s;
-    (void) v;
-    (void) vol;
-    (void) delta;
-}
-
-void alSynSetPitch(ALSynth *s, ALVoice *voice, f32 ratio) {
-    (void) s;
-    (void) voice;
-    (void) ratio;
-}
-
-void alSynSetPan(ALSynth *s, ALVoice *voice, ALPan pan) {
-    (void) s;
-    (void) voice;
-    (void) pan;
-}
-
-void alSynSetFXMix(ALSynth *s, ALVoice *voice, u8 fxmix) {
-    (void) s;
-    (void) voice;
-    (void) fxmix;
-}
-
-void alCSeqNew(ALCSeq *seq, u8 *ptr) {
-    (void) ptr;
-    memset(seq, 0, sizeof(*seq));
-}
-
-void alSeqpSetBank(ALSeqPlayer *seqp, ALBank *b) {
-    (void) seqp;
-    (void) b;
-}
-
-void alCSPNew(ALCSPlayer *seqp, ALSeqpConfig *config) {
-    (void) config;
-    memset(seqp, 0, sizeof(*seqp));
-}
-
-void alCSPSetSeq(ALCSPlayer *seqp, ALCSeq *seq) {
-    (void) seqp;
-    (void) seq;
-}
-
-void alCSPPlay(ALCSPlayer *seqp) {
-    (void) seqp;
-}
-
-void alCSPStop(ALCSPlayer *seqp) {
-    (void) seqp;
-}
-
-s32 alCSPGetState(ALCSPlayer *seqp) {
-    (void) seqp;
-    return AL_STOPPED;
-}
-
-void alCSPSetVol(ALCSPlayer *seqp, s16 vol) {
-    (void) seqp;
-    (void) vol;
-}
-
-/* The AI: no output yet */
 s32 osAiSetFrequency(u32 frequency) {
+    if (sStream == SND_STREAM_INVALID) {
+        kthread_attr_t attr;
+
+        snd_stream_init();
+        sStream = snd_stream_alloc(stream_data, STREAM_FRAMES * 2);
+        memset(&attr, 0, sizeof(attr));
+        attr.create_detached = true;
+        attr.stack_size = 8 * 1024;
+        attr.prio = PRIO_DEFAULT - 3; /* above the game's threads and the VI's */
+        attr.label = "ai";
+        thd_create_ex(&attr, stream_thread, NULL);
+        dc_log("ai: %u Hz, stream %d\n", (unsigned int) frequency, (int) sStream);
+    }
+    sFreq = frequency;
     return (s32) frequency;
 }
 
 s32 osAiSetNextBuffer(void *buf, u32 size) {
-    (void) buf;
-    (void) size;
+    const u32 frames = size / 4;
+    const s16 *in = buf;
+    u32 k, w;
+    int old;
+
+#if DC_AUDIO_LOG
+    {
+        /* debug: the output's peak, every 30 buffers (a second) */
+        static u32 nbuf, peak, clipped, total;
+
+        for (k = 0; k < frames * 2; k++) {
+            const u32 a = (u32) (in[k] < 0 ? -in[k] : in[k]);
+
+            peak = a > peak ? a : peak;
+            clipped += a >= 32767;
+        }
+        total += frames;
+        if (++nbuf % 30 == 0) {
+            static u64 last;
+            const u64 now = timer_us_gettime64();
+
+            dc_log("ai: %u frames, peak %u, clipped %u, buffered %u, %u ms\n", (unsigned int) total,
+                   (unsigned int) peak, (unsigned int) clipped, (unsigned int) queued(),
+                   (unsigned int) ((now - last) / 1000));
+            last = now;
+            peak = clipped = total = 0;
+        }
+    }
+#endif
+    w = sRingW;
+    for (k = 0; k < frames; k++) {
+        const u32 at = ((w + k) & (RING_FRAMES - 1)) * 2;
+
+        sRing[at] = in[2 * k];
+        sRing[at + 1] = in[2 * k + 1];
+    }
+    old = irq_disable();
+    sRingW = w + frames;
+    if (sRingW - sRingR > MAX_FRAMES) {
+        sRingR = sRingW - MAX_FRAMES;
+    }
+    irq_restore(old);
+    sLastFrames = frames;
+    if (!sStreamOn && sStream != SND_STREAM_INVALID && sRingW - sRingR >= TARGET_FRAMES) {
+        snd_stream_start(sStream, sFreq, 1);
+        sStreamOn = 1;
+    }
     return 0;
 }
 
 u32 osAiGetLength(void) {
-    return 0;
+    const u32 q = queued();
+
+    return q > TARGET_FRAMES + sLastFrames ? (q - TARGET_FRAMES - sLastFrames) * 4 : 0;
 }

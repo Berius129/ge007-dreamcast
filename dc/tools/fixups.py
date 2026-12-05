@@ -114,7 +114,15 @@ def array_copy_init(text, path, sources):
 
 @fix("src/audi.c")
 def audi(text, path):
-    return array_copy_init(text, path, ["CUSTOM_FX_PARAMS_N"])
+    text = array_copy_init(text, path, ["CUSTOM_FX_PARAMS_N"])
+    # The audio task runs at once on the audio thread (dc/src/ultra/aspmain.c), the reply sent
+    # as the scheduler sends it when a task is done. Through the scheduler it waited for the
+    # graphics task, which here is run on the scheduler's thread (up to 25 ms a frame in the
+    # mission intros): the audio thread made 20 buffers a second, not 30, and the sound broke
+    # up. On the N64 the audio task has the RSP first
+    return sub_once(text, "osSendMesg(osScGetCmdQ(&os_scheduler), (OSMesg)&info->task, OS_MESG_NOBLOCK);",
+                    "{ extern void dc_audio_run_task(OSTask *); dc_audio_run_task(&info->task.list); "
+                    "osSendMesg((OSMesgQueue *) info->task.msgQ, info->task.msg, OS_MESG_BLOCK); }", path)
 
 
 @fix("src/crash.c")
@@ -917,6 +925,21 @@ def report_hangs(text, path):
 
 for _hang_path in ("src/game/ob.c", "src/game/zlib.c", "src/game/image.c"):
     fix(_hang_path)(report_hangs)
+
+
+@fix("src/libultra/audio/cseq.c")
+def cseq_header(text, path):
+    # A compact MIDI sequence's header (its 16 track offsets and its division, s32 each) is
+    # read in place from the file as loaded from ROM: big-endian
+    mark = "/* dc: the header big-endian */"
+    if mark in text:
+        return text
+    text = sub_once(text, "tmpOff = seq->base->trackOffset[i];",
+                    "tmpOff = __builtin_bswap32(seq->base->trackOffset[i]);", path)
+    text, n = re.subn(r"seq->base->division", "(s32) __builtin_bswap32(seq->base->division)", text)
+    if n != 3:
+        raise SystemExit(f"fixups: {path}: {n} division reads (3 expected)")
+    return mark + "\n" + text
 
 
 def main():
