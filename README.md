@@ -99,12 +99,7 @@ Build options (`DC_CFLAGS="..." dc/build.sh`):
 
 ## AI use
 
-This port is developed with [Claude Code](https://claude.com/claude-code), Anthropic's AI
-coding assistant. Every commit in this repository is co-authored by it
-(`Co-Authored-By: Claude`): the porting code, the build tools, the debugging and the
-documentation were written with its help, under my direction, and tested in Flycast. The
-game's own code comes from the [n64decomp/007](https://github.com/n64decomp/007)
-decompilation, the work of its contributors.
+This project is developed with AI assistance ([Claude Code](https://claude.com/claude-code)).
 
 ## Credits
 
