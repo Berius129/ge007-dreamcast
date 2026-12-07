@@ -1,0 +1,21 @@
+# The builder image gets the source only: no ROM, no extracted assets, no local builds.
+.git
+**/.git
+build/
+toolchain/kos/
+toolchain/dc/
+toolchain/flycast*/
+toolchain/ares*/
+toolchain/environ.sh
+toolchain/*.log
+ge007/baserom*
+ge007/build/
+ge007/tools/ido5.3_recomp/build/
+**/*.z64
+**/*.n64
+**/*.v64
+**/*.gdi
+**/*.cdi
+**/*.iso
+extract.log
+.DS_Store

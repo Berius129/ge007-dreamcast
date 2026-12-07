@@ -21,3 +21,6 @@ build/
 extract.log
 .DS_Store
 toolchain/ares-nightly/
+
+# Release packages (release/package.sh)
+dist/

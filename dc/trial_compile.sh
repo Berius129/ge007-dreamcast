@@ -57,8 +57,10 @@ for f in "$@"; do
     # "#pragma region" (editor folding; indented ones IDO passes through as text): blank lines
     # Line markers after an indented directive keep its indentation: GCC wants them at column 1.
     # "#pragma pack(0)" is IDO's reset to the default packing: GCC's is "#pragma pack()"
-    sed -i '' -E -e 's/^[[:space:]]*#[[:space:]]*pragma[[:space:]]+(end)?region.*$//' \
-        -e 's/^[[:space:]]+(# [0-9]+ ")/\1/' -e 's/^#pragma pack\(0\)/#pragma pack()/' "$OUT/${n%.c}.i"
+    # (written to a temporary file: "sed -i" takes different arguments on macOS and Linux)
+    sed -E -e 's/^[[:space:]]*#[[:space:]]*pragma[[:space:]]+(end)?region.*$//' \
+        -e 's/^[[:space:]]+(# [0-9]+ ")/\1/' -e 's/^#pragma pack\(0\)/#pragma pack()/' \
+        "$OUT/${n%.c}.i" > "$OUT/${n%.c}.i.tmp" && mv "$OUT/${n%.c}.i.tmp" "$OUT/${n%.c}.i"
     if "$CC" $FLAGS -c "$OUT/${n%.c}.i" -o "$OUT/${n%.c}.o" 2> "$OUT/$n.err"; then
         ok=$((ok+1))
     else

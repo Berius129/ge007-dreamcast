@@ -12,8 +12,12 @@ KOS="$HERE/kos"
 DC="$HERE/dc"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}"
 
+# KallistiOS at a fixed commit, so every build (and the Docker builder) uses the same one
+KOS_COMMIT="${KOS_COMMIT:-9cb0ce9eb1da814d55d7a069c77188daee61be72}"
 if [ ! -d "$KOS" ]; then
-    git clone --depth 1 https://github.com/KallistiOS/KallistiOS.git "$KOS"
+    git init -q "$KOS"
+    git -C "$KOS" fetch -q --depth 1 https://github.com/KallistiOS/KallistiOS.git "$KOS_COMMIT"
+    git -C "$KOS" checkout -q FETCH_HEAD
 fi
 
 # Without texinfo installed, newlib's manuals (libgloss/doc) stop the build: a makeinfo that
