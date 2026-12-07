@@ -55,7 +55,26 @@ little-endian), segmented addresses, Rare's `inflate` decompressor, and the leve
 The fixes are applied to the decomp's sources at build time by
 [dc/tools/fixups.py](dc/tools/fixups.py); the submodule itself is unchanged.
 
-## Setup
+## Quick start: build the disc from your ROM
+
+No toolchain needed. Download `GE007-Dreamcast-Builder-<version>.zip` from
+[Releases](https://github.com/Berius129/ge007-dreamcast/releases), install and start
+[Docker Desktop](https://www.docker.com/products/docker-desktop/), then drop your GoldenEye 007
+(USA) ROM (`.z64`, `.v64` or `.n64`) on:
+
+| System | Drop the ROM on |
+|---|---|
+| macOS | `Build GE007 Disc.app` (the first time: right-click > Open, it isn't signed) |
+| Windows | `build-disc.bat` |
+| Linux | `build-disc.sh`, or run `./build-disc.sh /path/to/goldeneye.z64` |
+
+The first run downloads the builder image (about 1 GB, from
+`ghcr.io/berius129/ge007-dreamcast-builder`); the build takes a few minutes. The disc appears
+in a `GE007-Dreamcast` folder next to the ROM: open `disc.gdi` in Flycast. The image holds the
+toolchain and this source only. Your ROM is checked (SHA1) and never leaves your computer; the
+disc image contains it, so don't share the disc.
+
+## Setup (build from source)
 
 Requires macOS or Linux with Xcode command line tools or a host GCC, plus `git`, `curl` and
 `python3`.
