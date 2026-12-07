@@ -12,7 +12,7 @@ on your computer.
               (the first time, right-click the app > Open, because it isn't signed)
      Windows  build-disc.bat
      Linux    build-disc.sh   (or run: ./build-disc.sh /path/to/goldeneye.z64)
-3. Wait. The first time, Docker downloads the builder (about 1 GB); building takes a few
+3. Wait. The first time, Docker downloads the builder (about 400 MB); building takes a few
    minutes. The disc appears in a "GE007-Dreamcast" folder next to your ROM.
 4. Open GE007-Dreamcast/disc.gdi in Flycast: https://github.com/flyinghead/flycast
 

@@ -68,7 +68,7 @@ No toolchain needed. Download `GE007-Dreamcast-Builder-<version>.zip` from
 | Windows | `build-disc.bat` |
 | Linux | `build-disc.sh`, or run `./build-disc.sh /path/to/goldeneye.z64` |
 
-The first run downloads the builder image (about 1 GB, from
+The first run downloads the builder image (about 400 MB, from
 `ghcr.io/berius129/ge007-dreamcast-builder`); the build takes a few minutes. The disc appears
 in a `GE007-Dreamcast` folder next to the ROM: open `disc.gdi` in Flycast. The image holds the
 toolchain and this source only. Your ROM is checked (SHA1) and never leaves your computer; the
