@@ -55,6 +55,7 @@ static uint64_t pfVtx, pfCol, pfTex, pfEmit, pfTri, pfTriN, pfHdr, pfRdp, pfRdpN
 #define F3D_RDPHALF_CONT 0xB2
 #define F3D_RDPHALF_1 0xB4
 #define RDP_TEXRECT 0xE4
+#define RDP_TEXRECTFLIP 0xE5
 #define RDP_LOADTLUT 0xF0
 #define RDP_SETTILESIZE 0xF2
 #define RDP_LOADBLOCK 0xF3
@@ -1248,7 +1249,10 @@ static u32 fill_argb(u32 c) {
     return 0xFF000000 | ((p >> 11 & 31) << 19) | ((p >> 6 & 31) << 11) | ((p >> 1 & 31) << 3);
 }
 
-/* A screen-space quad (N64 pixels): textured from a tile if tile != NULL, else in argb */
+/* A screen-space quad (N64 pixels): textured from a tile if tile != NULL, else in argb.
+   s0..s1 is the texture coordinate across x, t0..t1 the one down y; with sRectFlip
+   (G_TEXRECTFLIP: the texture transposed) they are the texture's t and s. */
+static int sRectFlip;
 static void quad2(float x0, float y0, float x1, float y1, const Tile *tile, float s0, float t0, float s1, float t1,
                   u32 argb);
 static void quad(float x0, float y0, float x1, float y1, const Tile *tile, float s0, float t0, float s1, float t1,
@@ -1301,13 +1305,14 @@ static void quad2(float x0, float y0, float x1, float y1, const Tile *tile, floa
     emit_header(list, &hk);
     for (k = 0; k < 4; k++) {
         const int right = k & 1, bottom = k >> 1;
+        const float across = right ? s1 : s0, down = bottom ? t1 : t0;
 
         pv.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         pv.x = (right ? x1 : x0) * SCALE;
         pv.y = (bottom ? y1 : y0) * SCALE;
         pv.z = z;
-        pv.u = tile != NULL ? ((right ? s1 : s0) - tile->uls / 4.0f) / tex.w : 0.0f;
-        pv.v = tile != NULL ? ((bottom ? t1 : t0) - tile->ult / 4.0f) / tex.h : 0.0f;
+        pv.u = tile != NULL ? ((sRectFlip ? down : across) - tile->uls / 4.0f) / tex.w : 0.0f;
+        pv.v = tile != NULL ? ((sRectFlip ? across : down) - tile->ult / 4.0f) / tex.h : 0.0f;
         pv.argb = list == L_OP ? (argb | 0xFF000000) : argb;
         pv.oargb = 0;
         emit(list, &pv);
@@ -1871,6 +1876,29 @@ static void walk(const u32 *dl) {
                 strip_flush();
                 quad(xl, yl, x1, yh, tile, s, t, s + (x1 - xl) * dsdx, t + (yh - yl) * dtdy,
                      source_argb(0xFFFFFFFF));
+                break;
+            }
+            case RDP_TEXRECTFLIP: {
+                /* As G_TEXRECT with the texture transposed: s steps down y (dsdx), t across x
+                   (dtdy). Rotated text (front.c's folder tabs, setTextOrientation) */
+                const float xh = ((w0 >> 12) & 0xFFF) / 4.0f, yh = (w0 & 0xFFF) / 4.0f;
+                const float xl = ((w1 >> 12) & 0xFFF) / 4.0f, yl = (w1 & 0xFFF) / 4.0f;
+                const Tile *tile = &sTiles[(w1 >> 24) & 7];
+                const float s = (s16) (dl[1] >> 16) / 32.0f, t = (s16) (dl[1] & 0xFFFF) / 32.0f;
+                const float dsdx = (s16) (dl[3] >> 16) / 1024.0f;
+                float dtdy = (s16) (dl[3] & 0xFFFF) / 1024.0f;
+                float x1 = xh;
+
+                if (((sOtherH >> 20) & 3) == CYC_COPY) {
+                    dtdy /= 4.0f; /* as G_TEXRECT: four texels a pixel across x, the edge inclusive */
+                    x1 += 1.0f;
+                }
+                dl += 4;
+                strip_flush();
+                sRectFlip = 1;
+                quad(xl, yl, x1, yh, tile, t, s, t + (x1 - xl) * dtdy, s + (yh - yl) * dsdx,
+                     source_argb(0xFFFFFFFF));
+                sRectFlip = 0;
                 break;
             }
             case F3D_RDPHALF_1:

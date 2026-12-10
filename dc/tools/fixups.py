@@ -911,6 +911,83 @@ def signed_enums(text, path):
                     path)
 
 
+ENUM_RE = re.compile(r"\benum\s*(\w*)\s*\{([^{}]*)\}\s*(\w*)\s*;")
+# Values that only fit an unsigned or a 64-bit enum: a -1 member would make GCC take long long
+ENUM_PAST_INT_MAX = re.compile(r"0x[89A-Fa-f][0-9A-Fa-f]{7}\b|<<\s*31\b")
+
+
+def signed_enums_all(text, path):
+    # The same for every named enum of the game: one with no negative member gets
+    # <NAME>_DC_SIGNED = -1, so GCC types it int as IDO did. Unsigned, a loop counting levels
+    # down, "for (stageid = SP_LEVEL_EGYPT; stageid >= SP_LEVEL_DAM; stageid--)" (file2.c, the
+    # folder select screen), never ended. Values and sizes stay the same. Enums with constants
+    # past INT_MAX (flags) are left as they are: see signed_enums() for HEADS.
+    def add(m):
+        name, body = m.group(1) or m.group(3), m.group(2)
+        if not name or re.search(r"=\s*-", body) or ENUM_PAST_INT_MAX.search(body):
+            return m.group(0)
+        stripped = body.rstrip()
+        sep = "" if stripped.endswith(",") else ","
+        member = f"{sep}\n    {name}_DC_SIGNED = -1 /* dc: signed, as IDO's */\n"
+        return m.group(0).replace(body, stripped + member, 1)
+
+    return ENUM_RE.sub(add, text)
+
+
+for _enum_path in ("src/bondconstants.h", "src/bondaicommands.h", "src/memp.h", "src/snd.h",
+                   "src/joy.c", "src/rmon.c", "src/game/bg.c", "src/game/cheat.h",
+                   "src/game/chraidata.c", "src/game/indy_commands.h", "src/game/mpmenu.h",
+                   "src/game/ob.h", "src/game/options.h", "src/game/spectrum.h",
+                   "src/game/textrelated.h"):
+    fix(_enum_path)(signed_enums_all)
+
+
+@fix("src/game/front.c")
+def folder_hit_box(text, path):
+    # The folder screen's hit test gives projectRectCornersTo2D &xmin and &ymin as coord2d
+    # pairs: it reads xmax and ymax from the next word on IDO's stack. GCC lays the locals out
+    # its own way, the box came out wrong and no folder could be picked. Real pairs here
+    return sub_once(text,
+                    "            modelGetXYExtents(walletinst[foldernum], &xmax, &xmin, &ymax, &ymin);\n"
+                    "            projectRectCornersTo2D(&folderpositions_camspace[foldernum], &xmin, &ymin, "
+                    "&folderbbox.right, &folderbbox.left);\n",
+                    "            { struct coord2d xr, yr; /* dc: (xmin, xmax), (ymin, ymax) as IDO's stack had them */\n"
+                    "            modelGetXYExtents(walletinst[foldernum], &xr.f[1], &xr.f[0], &yr.f[1], &yr.f[0]);\n"
+                    "            projectRectCornersTo2D(&folderpositions_camspace[foldernum], &xr, &yr, "
+                    "(struct coord2d *) &folderbbox.right, (struct coord2d *) &folderbbox.left); }\n",
+                    path)
+
+
+@fix("src/game/front.c")
+def menu_constructor_returns(text, path):
+    # constructor_menu07_missionsel and constructor_menu0D_missioncomplete end without
+    # "return DL;": with IDO the caller got frontDrawCursor's result, still in v0. With GCC
+    # that is undefined (the display list pointer the menu loop goes on with)
+    for name in ("constructor_menu07_missionsel", "constructor_menu0D_missioncomplete"):
+        start = text.find("\nGfx *" + name + "(Gfx *DL)\n")
+        end = text.find("\n}\n", start)
+        if start < 0 or end < 0:
+            raise SystemExit(f"fixups: {path}: {name} not found")
+        body = text[start:end]
+        if body.rstrip().endswith("return DL; /* dc */"):
+            continue
+        if not body.rstrip().endswith("DL = frontDrawCursor(DL);"):
+            raise SystemExit(f"fixups: {path}: {name} does not end as expected")
+        text = text[:end] + "\n    return DL; /* dc */" + text[end:]
+    return text
+
+
+@fix("src/game/gunfire.c")
+def ammo_redirect_return(text, path):
+    # The same: the ammo counter's wrapper returned its callee's display list in v0 only
+    return sub_once(text,
+                    "{\n    microcode_generation_ammo_related(gdl, tconfig, x, y, arg4, arg5, arg6, arg7, "
+                    "0xff, 0xff, 0xff, 0xff);\n}",
+                    "{\n    return microcode_generation_ammo_related(gdl, tconfig, x, y, arg4, arg5, arg6, arg7, "
+                    "0xff, 0xff, 0xff, 0xff); /* dc */\n}",
+                    path)
+
+
 def report_hangs(text, path):
     # The game stops itself on bad data with an empty endless loop (a read past a file's end,
     # a zlib or texture format error). Here such a loop would starve every other thread, so

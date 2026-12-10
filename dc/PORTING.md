@@ -771,3 +771,29 @@ captures **only Flycast's window** (`screencapture -l`, the window found by
 `dc/tools/shots/flycast_window.swift`, built into `build/dc/flycast_window` with
 `swiftc -O dc/tools/shots/flycast_window.swift -o build/dc/flycast_window`). It starts Flycast
 again when it fails while starting itself.
+
+## Menus
+
+The front end now runs from the title to a mission: folder select, mode select, mission
+select, difficulty, briefing, and the mission itself (`MENU_RUN_STAGE`). Four things stood in
+the way:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| folder select frozen (black, no graphics task; the VI kept running) | `fileGetHighestStageDifficultyCompletedForFolder` (`file2.c`) counts levels down, `stageid >= SP_LEVEL_DAM` (0). GCC makes an enum with no negative member unsigned, so the test always held and the loop never ended | every named game enum without a negative member gets `<NAME>_DC_SIGNED = -1`: signed `int`, as IDO's (`signed_enums_all` in `fixups.py`). Enums with constants past `INT_MAX` (flags) are left alone: a -1 would make them 64-bit |
+| no folder could be picked | the hit test hands `projectRectCornersTo2D` `&xmin` and `&ymin` as `coord2d` pairs: xmax and ymax were the next words of IDO's stack frame, not GCC's | real pairs (`folder_hit_box`) |
+| (undefined, worked by luck) | `constructor_menu07_missionsel`, `constructor_menu0D_missioncomplete` and gunfire.c's `set_rgba_redirect_generate_microcode` end without `return`: on the N64 the last call's display list was still in v0 | `return` added (`menu_constructor_returns`, `ammo_redirect_return`) |
+| the folder tabs' text missing (START, NEXT, PREVIOUS) | rotated text is `G_TEXRECTFLIP` (0xE5), which the renderer dropped | drawn as `G_TEXRECT` with the texture transposed (`sRectFlip` in `dc_gfx.c`) |
+
+The demos stay in sync with the signed enums (Dam 1 and Facility 3 checked).
+
+**Driving the menus unattended:** `DC_CFLAGS=-DDC_AUTOPAD=n` (`cont.c`) presses through the
+front end on pad 1 until menu `n` (`MENU_*`): Start on the title and the briefing, A on the
+folder, mode, mission (Dam) and difficulty (Agent) screens. 7 stops at mission select, 11 runs
+the mission. Every menu change is logged (`menu: n`).
+
+Open:
+- **The briefing's objectives:** only "a." shows, without its text.
+- **Dam started from the menus:** Flycast's dynarec stops about 3 seconds in (`Verify Failed:
+  bm_GetCode(block->addr) == ngen_FailedToFindBlock`, in `bm_AddBlock`), every run. The demos
+  load the same stage without it.

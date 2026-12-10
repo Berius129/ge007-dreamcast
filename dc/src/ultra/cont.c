@@ -22,6 +22,46 @@ static s8 stick(int v) {
     return (s8) (v < -80 ? -80 : v > 80 ? 80 : v);
 }
 
+/* Debug: DC_AUTOPAD=n (DC_CFLAGS=-DDC_AUTOPAD=7 dc/build.sh) drives the front end from pad 1
+   until menu n (front.c's MENU_*), by the menu showing: Start on the title, A on the folder,
+   mode, mission (Dam, where the cursor starts) and difficulty (Agent) screens, Start on the
+   briefing. 7 stops at mission select, 11 runs the mission. Every menu change is logged. For
+   testing the menus in Flycast unattended. */
+#ifdef DC_AUTOPAD
+extern s32 current_menu;
+
+static u16 autopad(void) {
+    static s32 last = -2, polls;
+    u16 press;
+
+    if (current_menu != last) {
+        dc_log("menu: %d\n", (int) current_menu);
+        last = current_menu;
+        polls = 0;
+    }
+    polls++;
+    if (current_menu >= DC_AUTOPAD) {
+        return 0;
+    }
+    switch (current_menu) {
+    case 4:  /* the title */
+    case 10: /* the briefing */
+        press = START_BUTTON;
+        break;
+    case 5: /* the folders */
+    case 6: /* the mode */
+    case 7: /* the missions */
+    case 8: /* the difficulty */
+        press = A_BUTTON;
+        break;
+    default:
+        return 0;
+    }
+    /* held 6 polls after 90 on the menu, again every 120 if the menu stays */
+    return polls >= 90 && (polls - 90) % 120 < 6 ? press : 0;
+}
+#endif
+
 static void read_pads(void) {
     int n;
 
@@ -47,6 +87,11 @@ static void read_pads(void) {
         if (st->buttons & CONT_DPAD_RIGHT) b |= R_CBUTTONS;
         if (st->rtrig > 128) b |= Z_TRIG;
         if (st->ltrig > 128) b |= R_TRIG;
+#ifdef DC_AUTOPAD
+        if (n == 0) {
+            b |= autopad();
+        }
+#endif
         p->button = b;
         p->stick_x = stick(st->joyx);
         p->stick_y = stick(-st->joyy); /* the N64's y is up */
