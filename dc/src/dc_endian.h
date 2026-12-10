@@ -18,4 +18,7 @@ void dc_swap_seq_bank(void *p, int entries);
 /* n big-endian 32-bit words made native */
 void dc_swap_words(void *p, int n);
 
+/* n big-endian 16-bit halfwords made native */
+void dc_swap_halves(void *p, int n);
+
 #endif

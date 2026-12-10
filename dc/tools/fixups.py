@@ -977,6 +977,29 @@ def menu_constructor_returns(text, path):
     return text
 
 
+@fix("src/game/front.c")
+def briefing_native(text, path):
+    # A stage's briefing file (Ubrief*Z) is all u16: four briefing pages' text ids, then the
+    # objectives' text ids and the difficulty each starts at. Loaded as in the N64's memory,
+    # each read swapped: objective texts came out empty, and an objective from Secret Agent
+    # on (1, read as 256) was dropped
+    old = ("    ptrbriefingdata = _fileNameLoadToAddr(mission_folder_setup_entries[briefingpage].briefing_name_ptr, "
+           "FILELOADMETHOD_DEFAULT, (u8 *) temp_s0, argg);\n")
+    new = old + ("    { extern void dc_swap_halves(void *, int); /* dc */\n"
+                 "      dc_swap_halves(ptrbriefingdata, sizeof(struct BriefingData) / 2); }\n")
+    return sub_once(text, old, new, path)
+
+
+@fix("src/game/bondview2.c")
+def player_tick_matrix(text, path):
+    # playerTick multiplies Bond's body matrix into "f32 mtx[15]" (a 4x4 matrix is 16): when his
+    # body is on screen (a mission's intro, started from the menus; the demos skip it) m[3][3],
+    # 1.0f, went one word past it. Harmless in IDO's frame; in GCC's it was playerTick's return
+    # address, and the game jumped to 0x3F800000 (Flycast's dynarec stopped, its interpreter
+    # rebooted)
+    return sub_once(text, "    f32 mtx[15];\n", "    f32 mtx[16]; /* dc: 4x4 */\n", path)
+
+
 @fix("src/game/gunfire.c")
 def ammo_redirect_return(text, path):
     # The same: the ammo counter's wrapper returned its callee's display list in v0 only

@@ -23,7 +23,7 @@ static s8 stick(int v) {
 }
 
 /* Debug: DC_AUTOPAD=n (DC_CFLAGS=-DDC_AUTOPAD=7 dc/build.sh) drives the front end from pad 1
-   until menu n (front.c's MENU_*), by the menu showing: Start on the title, A on the folder,
+   until menu n (front.c's MENU_*), by the menu showing: Start on the intro and the title, A on the folder,
    mode, mission (Dam, where the cursor starts) and difficulty (Agent) screens, Start on the
    briefing. 7 stops at mission select, 11 runs the mission. Every menu change is logged. For
    testing the menus in Flycast unattended. */
@@ -44,6 +44,10 @@ static u16 autopad(void) {
         return 0;
     }
     switch (current_menu) {
+    case 0:  /* the legal screen, the logos and the gun barrel: skipped */
+    case 1:
+    case 2:
+    case 3:
     case 4:  /* the title */
     case 10: /* the briefing */
         press = START_BUTTON;

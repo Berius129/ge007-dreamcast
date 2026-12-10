@@ -83,3 +83,12 @@ void dc_swap_words(void *p, int n) {
         w[i] = dc_bswap32(w[i]);
     }
 }
+
+void dc_swap_halves(void *p, int n) {
+    u16 *h = p;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        h[i] = dc_bswap16(h[i]);
+    }
+}

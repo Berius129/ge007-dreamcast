@@ -26,7 +26,7 @@ hasn't been tested on real Dreamcast hardware yet.**
 | Graphics | levels, characters, sky, fog, translucency, decals, the first-person gun and the HUD |
 | Frame rate (Flycast) | gameplay and menus 58–60 fps; the heaviest scenes, such as Dam's opening flyover, 20–40 fps |
 | Sound | music and effects: the game's audio library and sequences, the audio microcode in C, AICA output |
-| Menus | title, folder select, mode select, mission select, difficulty and briefing work; a mission started from them stops Flycast a few seconds in (under investigation) |
+| Menus | title, folder select, mode select, mission select, difficulty and briefing work, and start the mission (Dam tested: intro, then first person) |
 | Controls | Dreamcast pads read through maple with a provisional mapping; **not playable yet** |
 | Saves | kept in RAM for now (no VMU yet) |
 | Real hardware | **not tested yet** |

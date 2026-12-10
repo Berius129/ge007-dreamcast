@@ -792,8 +792,13 @@ front end on pad 1 until menu `n` (`MENU_*`): Start on the title and the briefin
 folder, mode, mission (Dam) and difficulty (Agent) screens. 7 stops at mission select, 11 runs
 the mission. Every menu change is logged (`menu: n`).
 
-Open:
-- **The briefing's objectives:** only "a." shows, without its text.
-- **Dam started from the menus:** Flycast's dynarec stops about 3 seconds in (`Verify Failed:
-  bm_GetCode(block->addr) == ngen_FailedToFindBlock`, in `bm_AddBlock`), every run. The demos
-  load the same stage without it.
+Two more, once the menus led into a mission:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| the briefing's objectives: only "a.", no text, objectives missing | the briefing file (`Ubrief*Z`, all `u16`: the pages' text ids, then each objective's text id and first difficulty) is used as loaded, in the N64's byte order | its halfwords made native after loading (`briefing_native`, `dc_swap_halves`) |
+| Dam started from the menus: Flycast's dynarec stopped about 3 s in (`Verify Failed: bm_GetCode(block->addr) == ngen_FailedToFindBlock`); its interpreter rebooted the console instead | `playerTick` (`bondview2.c`) multiplies Bond's body matrix into `f32 mtx[15]` when his body is on screen (the mission's intro; the demos skip it): the 16th float, m[3][3] = 1.0f, overwrote playerTick's return address, and the game jumped to 0x3F800000. Found from `DC_THREAD_REPORT` (the game thread at `pc 3fb3be06 pr 3f800000`), then `DC_SSP=1` (`stack smashed` in playerTick) | `mtx[16]` (`player_tick_matrix`). No other array under 16 words in the decomp is used as a matrix |
+
+With them, a mission started from the menus plays its intro (the cameras, "Nine years ago") and
+goes into first person, about 20 fps in Flycast. `DC_AUTOPAD` also skips the intro (Start on
+the logos and the gun barrel).
