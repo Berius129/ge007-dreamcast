@@ -12,6 +12,19 @@
 
 #define MAXPADS 4
 
+/* The Dreamcast pad's buttons (cont_state_t.buttons), by value: KOS names them CONT_A, CONT_B,
+   CONT_START..., and the N64's os.h, included after it, redefines CONT_A (0x8000), CONT_B and
+   CONT_START with its own values. Tested with those, A, B and Start never registered. */
+#define MAPLE_B          (1u << 1)
+#define MAPLE_A          (1u << 2)
+#define MAPLE_START      (1u << 3)
+#define MAPLE_DPAD_UP    (1u << 4)
+#define MAPLE_DPAD_DOWN  (1u << 5)
+#define MAPLE_DPAD_LEFT  (1u << 6)
+#define MAPLE_DPAD_RIGHT (1u << 7)
+#define MAPLE_Y          (1u << 9)
+#define MAPLE_X          (1u << 10)
+
 static OSContPad sPads[MAXPADS];
 
 static s8 stick(int v) {
@@ -80,20 +93,33 @@ static void read_pads(void) {
             p->errno = CONT_NO_RESPONSE_ERROR;
             continue;
         }
-        if (st->buttons & CONT_A) b |= A_BUTTON;
-        if (st->buttons & CONT_B) b |= B_BUTTON;
-        if (st->buttons & CONT_X) b |= L_TRIG;
-        if (st->buttons & CONT_Y) b |= U_JPAD;
-        if (st->buttons & CONT_START) b |= START_BUTTON;
-        if (st->buttons & CONT_DPAD_UP) b |= U_CBUTTONS;
-        if (st->buttons & CONT_DPAD_DOWN) b |= D_CBUTTONS;
-        if (st->buttons & CONT_DPAD_LEFT) b |= L_CBUTTONS;
-        if (st->buttons & CONT_DPAD_RIGHT) b |= R_CBUTTONS;
+        if (st->buttons & MAPLE_A) b |= A_BUTTON;
+        if (st->buttons & MAPLE_B) b |= B_BUTTON;
+        if (st->buttons & MAPLE_X) b |= L_TRIG;
+        if (st->buttons & MAPLE_Y) b |= U_JPAD;
+        if (st->buttons & MAPLE_START) b |= START_BUTTON;
+        if (st->buttons & MAPLE_DPAD_UP) b |= U_CBUTTONS;
+        if (st->buttons & MAPLE_DPAD_DOWN) b |= D_CBUTTONS;
+        if (st->buttons & MAPLE_DPAD_LEFT) b |= L_CBUTTONS;
+        if (st->buttons & MAPLE_DPAD_RIGHT) b |= R_CBUTTONS;
         if (st->rtrig > 128) b |= Z_TRIG;
         if (st->ltrig > 128) b |= R_TRIG;
 #ifdef DC_AUTOPAD
         if (n == 0) {
             b |= autopad();
+        }
+#endif
+#ifdef DC_PADLOG
+        /* Debug: DC_PADLOG=1 logs every change of pad 1 (maple buttons, triggers, N64 buttons) */
+        if (n == 0) {
+            static u32 lastraw = ~0u;
+            const u32 raw = st->buttons ^ ((u32) (st->ltrig > 128) << 30) ^ ((u32) (st->rtrig > 128) << 31);
+
+            if (raw != lastraw) {
+                dc_log("pad: maple %08x lt %d rt %d -> n64 %04x\n", (unsigned int) st->buttons, st->ltrig,
+                       st->rtrig, (unsigned int) b);
+                lastraw = raw;
+            }
         }
 #endif
         p->button = b;

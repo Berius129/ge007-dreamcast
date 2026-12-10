@@ -802,3 +802,13 @@ Two more, once the menus led into a mission:
 With them, a mission started from the menus plays its intro (the cameras, "Nine years ago") and
 goes into first person, about 20 fps in Flycast. `DC_AUTOPAD` also skips the intro (Start on
 the logos and the gun barrel).
+
+### The pad's buttons
+
+A, B and Start never reached the game from a real pad (the menus had been driven with
+`DC_AUTOPAD`, which sets N64 bits directly): `cont.c` tested `cont_state_t.buttons` with
+`CONT_A`, `CONT_B` and `CONT_START`, which KOS defines as the maple bits (0x04, 0x02, 0x08) but
+the N64's `os.h`, included after it, redefines as its own (0x8000, 0x4000, 0x1000); `-w` hid the
+redefinition. The D-pad, X and Y worked (no N64 names for them). The maple bits are now spelled
+out (`MAPLE_*`). `DC_CFLAGS=-DDC_PADLOG=1` logs every change of pad 1: the maple buttons, the
+triggers and the N64 buttons they became (`pad: maple 00000004 lt 0 rt 0 -> n64 8000`).
