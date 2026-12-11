@@ -869,19 +869,20 @@ static int combiner_texel_product(void) {
    while it, the tile and the texture cache's own generation stay the same */
 static u32 sTexState = 1;
 static DcTexKey sTexKey; /* the key of tile_texture's last texture */
+static int sTexNoMip;    /* a 2D rectangle's texture: not mipmapped (drawn at its size or larger) */
 
 static int tile_texture2(const Tile *tile, DcTex *tex, HdrKey *hk);
 
 static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
     static const Tile *lastTile;
     static u32 lastState, lastGen;
-    static int lastOk;
+    static int lastOk, lastNoMip;
     static DcTex lastTex;
     static HdrKey lastHk;
     static DcTexKey lastKey;
     const u32 gen = dc_tex_generation();
 
-    if (tile == lastTile && lastState == sTexState && lastGen == gen) {
+    if (tile == lastTile && lastState == sTexState && lastGen == gen && lastNoMip == sTexNoMip) {
         if (lastOk) {
             *tex = lastTex;
             sTexKey = lastKey;
@@ -893,7 +894,7 @@ static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
         return lastOk;
     }
     lastOk = tile_texture2(tile, tex, hk);
-    lastTile = tile, lastState = sTexState, lastGen = dc_tex_generation();
+    lastTile = tile, lastState = sTexState, lastGen = dc_tex_generation(), lastNoMip = sTexNoMip;
     if (lastOk) {
         lastTex = *tex;
         lastHk = *hk;
@@ -931,13 +932,15 @@ static int tile_texture2(const Tile *tile, DcTex *tex, HdrKey *hk) {
             key.clamp2 = ((t1->cms & 2) ? 1 : 0) | ((t1->cmt & 2) ? 2 : 0);
         }
     }
+    key.edge = (tile->cms & 2 ? 1 : 0) | (tile->cmt & 2 ? 2 : 0) | (sTexNoMip ? 4 : 0) | (tile->cms & 1 ? 8 : 0) |
+               (tile->cmt & 1 ? 16 : 0);
     {
         if (dc_tex_get(&key, tex)) {
             sTexKey = key;
             hk->vram = tex->vram;
             hk->fmt = tex->fmt;
-            hk->w = tex->w;
-            hk->h = tex->h;
+            hk->w = tex->vw;
+            hk->h = tex->vh;
             hk->flip = ((tile->cms & 1) ? PVR_UVFLIP_U : 0) | ((tile->cmt & 1) ? PVR_UVFLIP_V : 0);
             hk->clamp = ((tile->cms & 2) ? PVR_UVCLAMP_U : 0) | ((tile->cmt & 2) ? PVR_UVCLAMP_V : 0);
             return 1;
@@ -1601,9 +1604,11 @@ static void quad2(float x0, float y0, float x1, float y1, const Tile *tile, floa
     z = sDepthSeen ? overlay_z(&hk, list) : Z_2D;
     hk.bsrc = (u8) sBlendSrc;
     hk.bdst = (u8) sBlendDst;
+    sTexNoMip = 1;
     if (tile != NULL && !tile_texture(tile, &tex, &hk)) {
         tile = NULL;
     }
+    sTexNoMip = 0;
     emit_header(list, &hk);
     for (k = 0; k < 4; k++) {
         const int right = k & 1, bottom = k >> 1;
@@ -1652,6 +1657,7 @@ static void strip_flush(void) {
     key.w = ((sStrip.tile.lrs - sStrip.tile.uls) >> 2) + 1;
     key.h = (u16) sStrip.rows;
     key.stride = (u16) (sStrip.row_bytes * 8 / (sStrip.tile.siz == 3 ? 32u : (4u << sStrip.tile.siz)));
+    key.edge = 7; /* clamped, not mipmapped */
     memset(&hk, 0, sizeof(hk));
     hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
     overlay_flush(1); /* in the order drawn */
@@ -1661,8 +1667,8 @@ static void strip_flush(void) {
     if (dc_tex_get(&key, &tex)) {
         hk.vram = tex.vram;
         hk.fmt = tex.fmt;
-        hk.w = tex.w;
-        hk.h = tex.h;
+        hk.w = tex.vw;
+        hk.h = tex.vh;
         hk.clamp = PVR_UVCLAMP_UV;
     }
     emit_header(list, &hk);
@@ -2611,7 +2617,7 @@ static int room_textures(RoomEntry *e, int all) {
         if (!dc_tex_get(&m->key, &tex)) {
             return 0;
         }
-        if (m->hk.w != tex.w || m->hk.h != tex.h) {
+        if (m->hk.w != tex.vw || m->hk.h != tex.vh) {
             return 0; /* its coordinates' factors were the other size's */
         }
         if (m->hk.vram != tex.vram || m->hk.fmt != tex.fmt) {
@@ -3692,6 +3698,112 @@ static void frame_begin(void) {
     sClipGen++;
 }
 
+/* The frame rate counter: the frames a second over the last half second, in the screen's top
+   left corner over everything (translucent list, in front of any depth the scene and the
+   overlays use), in a 3x5 pixel font drawn as untextured rectangles. DC_FPS=0 removes it */
+#ifndef DC_FPS
+#define DC_FPS 1
+#endif
+#define FPS_Z 100000.0f
+#define FPS_PX 3.0f /* a font pixel's size on the 640x480 screen */
+static void fps_rect(float x0, float y0, float x1, float y1, float z, u32 argb) {
+    int k;
+
+    for (k = 0; k < 4; k++) {
+        pvr_vertex_t pv;
+
+        pv.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+        pv.x = (k & 1) ? x1 : x0;
+        pv.y = (k & 2) ? y1 : y0;
+        pv.z = z;
+        pv.u = pv.v = 0.0f;
+        pv.argb = argb;
+        pv.oargb = 0;
+        emit(L_TR, &pv);
+    }
+}
+
+static void fps_overlay(uint64_t now) {
+    /* The glyphs' rows, top first, 3 bits each (bit 2 the left column) */
+    static const u8 font[14][5] = {
+        { 7, 5, 5, 5, 7 }, { 2, 6, 2, 2, 7 }, { 7, 1, 7, 4, 7 }, { 7, 1, 7, 1, 7 }, { 5, 5, 7, 1, 1 },
+        { 7, 4, 7, 1, 7 }, { 7, 4, 7, 5, 7 }, { 7, 1, 1, 1, 1 }, { 7, 5, 7, 5, 7 }, { 7, 5, 7, 1, 7 },
+        { 0, 0, 0, 0, 2 }, /* . */ { 7, 4, 7, 4, 4 }, /* F */ { 7, 5, 7, 4, 4 }, /* P */ { 7, 4, 7, 1, 7 } /* S */
+    };
+    static uint64_t last, sum;
+    static u32 n, fps10; /* frames a second, times 10 */
+    u8 text[8];
+    int len = 0, i, row, col, runs = 0;
+    float x;
+    HdrKey hk;
+
+    if (last != 0) {
+        sum += now - last;
+        n++;
+        if (sum >= 500000) {
+            fps10 = (u32) ((n * 10000000ull + sum / 2) / sum);
+            sum = 0, n = 0;
+        }
+    }
+    last = now;
+    if (fps10 == 0) {
+        return;
+    }
+    if (fps10 >= 1000) {
+        text[len++] = fps10 / 1000 % 10;
+    }
+    if (fps10 >= 100) {
+        text[len++] = fps10 / 100 % 10;
+    }
+    text[len++] = fps10 / 10 % 10;
+    text[len++] = 10;
+    text[len++] = fps10 % 10;
+    text[len++] = 255; /* a space */
+    text[len++] = 11, text[len++] = 12;
+    text[len++] = 13;
+    for (i = 0; i < len; i++) {
+        if (text[i] != 255) {
+            for (row = 0; row < 5; row++) {
+                runs += font[text[i]][row] == 5 ? 2 : font[text[i]][row] != 0;
+            }
+        }
+    }
+    if (sBlockCount[L_TR] + 2 + 4 * (runs + 1) > sListCaps[L_TR]) {
+        return;
+    }
+    memset(&hk, 0, sizeof(hk));
+    hk.depthcmp = PVR_DEPTHCMP_GEQUAL;
+    hk.zwrite = 1;
+    hk.bsrc = PVR_BLEND_SRCALPHA;
+    hk.bdst = PVR_BLEND_INVSRCALPHA;
+    emit_header(L_TR, &hk);
+    x = 24.0f;
+    fps_rect(x - FPS_PX, 20.0f - FPS_PX, x + (len * 4 - 1) * FPS_PX + FPS_PX, 20.0f + 6 * FPS_PX, FPS_Z, 0x90000000);
+    for (i = 0; i < len; i++, x += 4 * FPS_PX) {
+        if (text[i] == 255) {
+            continue;
+        }
+        for (row = 0; row < 5; row++) {
+            const float y = 20.0f + row * FPS_PX;
+            const u8 bits = font[text[i]][row];
+
+            for (col = 0; col < 3;) {
+                int end;
+
+                if (!(bits & (4 >> col))) {
+                    col++;
+                    continue;
+                }
+                for (end = col; end < 3 && (bits & (4 >> end)); end++) {
+                }
+                fps_rect(x + col * FPS_PX, y, x + end * FPS_PX, y + FPS_PX, FPS_Z + 1.0f,
+                         fps10 >= 295 ? 0xFF60FF60 : fps10 >= 200 ? 0xFFFFE040 : 0xFFFF5050);
+                col = end;
+            }
+        }
+    }
+}
+
 void dc_gfx_run_task(OSTask *task) {
     static u32 frame;
     /* Timing (microseconds, summed over the frames between two reports): the time from one
@@ -3848,6 +3960,9 @@ void dc_gfx_run_task(OSTask *task) {
     strip_flush();
     overlay_flush(1);
     guard_frame_end();
+    if (DC_FPS) {
+        fps_overlay(t0);
+    }
 #ifdef DC_BENCH
         {
             static uint64_t sum;

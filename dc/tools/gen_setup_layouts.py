@@ -5,8 +5,9 @@ Object records (propDefs): one per PROPDEF type, as long as the game's sizepropd
 branch it compiles) makes it. The structure comes from that branch's sizeof(X) or, where it
 uses a constant, from the other branch's structure: cut to the constant, or, when that
 structure is only a placeholder shorter than it (u16 unk4), header then words (the game
-reads those records as MissionObjectiveRecord: words). KeyRecord's union is its key flags
-word. Intro commands: one per INTROTYPE. Then the setup's plain records.
+reads those records as MissionObjectiveRecord: words), but for the objectives' and the watch
+briefing's texts, read by halves and bytes. KeyRecord's union is its key flags word. Intro
+commands: one per INTROTYPE. Then the setup's plain records.
 
 Usage: gen_setup_layouts.py <out.c>
 """
@@ -93,6 +94,12 @@ def main():
                 lay = lay[:size]
         if k == "PROPDEF_KEY":
             lay = lay[:-4] + "4..."  # keyflags (keyID is its top byte: a fixup reads it so)
+        if k in ("PROPDEF_OBJECTIVE_START", "PROPDEF_WATCH_MENU_OBJECTIVE_TEXT"):
+            # read as objective_entry / watchMenuObjectiveText: the text id is the half at 0xA of
+            # the word at 8, the difficulty the byte at 0xF of the word at 0xC (a flag at 0xE).
+            # As words, their halves and bytes would be in the other order
+            assert lay == header + words(3), (k, lay)
+            lay = header + "4..." + "2.2." + ("2.11" if k == "PROPDEF_OBJECTIVE_START" else "4...")
         # whole padding words: words
         out = list(lay)
         for i in range(0, len(out), 4):

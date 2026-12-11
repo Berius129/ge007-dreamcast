@@ -28,13 +28,17 @@ typedef struct {
     u8 fmt2, siz2, pad2, block2;
     s8 shift2_s, shift2_t;
     s16 off2_s, off2_t;
-    u8 clamp2, n64words2, be2, pad3;
+    u8 clamp2, n64words2, be2;
+    u8 edge; /* how it is read past its edges: bits 0 and 1 clamped in s and t, 3 and 4
+                mirrored (else it repeats); bit 2: never mipmapped (2D images, drawn at their
+                size or larger) */
 } DcTexKey;
 
 typedef struct {
     pvr_ptr_t vram;
-    u16 w, h;   /* power-of-two size in VRAM */
-    u32 fmt;    /* PVR_TXRFMT_* */
+    u16 w, h;   /* power-of-two size the coordinates are for (u = s / w): mipmapped, a repeating side is the square's */
+    u16 vw, vh; /* size in VRAM (the header's): a mipmapped texture is square, w x h stretched */
+    u32 fmt;    /* PVR_TXRFMT_*, with bit 31 (the header's mode 3: mipmapped) */
     u8 dynamic; /* its texels may change in place: checked (and converted again) once a frame
                    when asked for */
 } DcTex;

@@ -16,6 +16,7 @@
  * Formats: RGBA16 -> ARGB1555; RGBA32, IA, I -> ARGB4444; CI4/CI8 through their palette ->
  * ARGB1555. Sizes are rounded up to powers of two (the PVR's rule), the extra filled by
  * repeating the edge (or, for a power-of-two source under the minimum of 8, the texture).
+ * Textures of up to 256 a side are mipmapped (see "Mipmaps" below), the rest not.
  */
 #include "../ultra/dc_ultra.h"
 #include <dc/pvr.h>
@@ -34,6 +35,7 @@ typedef struct {
     DcTexKey key;
     pvr_ptr_t vram;
     u16 w, h; /* power-of-two size in VRAM */
+    u16 side; /* mipmapped as a square of that side; 0: not */
     u32 fmt;  /* PVR_TXRFMT_* */
     u32 used; /* frame last used */
     u32 sum;  /* dynamic textures: a checksum of the texels (and palette) converted */
@@ -447,7 +449,8 @@ static u16 product_texel(const DcTexKey *k, const DcTexKey *k2, int x, int y) {
                    (u32) (a[0] * b[0] / 255.0f));
 }
 
-static void convert(const DcTexKey *k, pvr_ptr_t vram, u16 w, u16 h) {
+/* The source as w x h texels (powers of two) into buf */
+static void base_image(const DcTexKey *k, u16 *buf, u16 w, u16 h) {
     const int rx = (k->w & (k->w - 1)) == 0, ry = (k->h & (k->h - 1)) == 0;
     int x, y;
 
@@ -458,16 +461,252 @@ static void convert(const DcTexKey *k, pvr_ptr_t vram, u16 w, u16 h) {
         second_key(k, &k2);
         for (y = 0; y < h; y++) {
             for (x = 0; x < w; x++) {
-                sBuf[y * w + x] = product_texel(&k1, &k2, rx ? x % k->w : x, ry ? y % k->h : y);
+                buf[y * w + x] = product_texel(&k1, &k2, rx ? x % k->w : x, ry ? y % k->h : y);
             }
         }
-        pvr_txr_load(sBuf, vram, (size_t) w * h * 2);
         return;
     }
     for (y = 0; y < h; y++) {
         for (x = 0; x < w; x++) {
-            sBuf[y * w + x] = texel(k, rx ? x % k->w : x, ry ? y % k->h : y);
+            buf[y * w + x] = texel(k, rx ? x % k->w : x, ry ? y % k->h : y);
         }
+    }
+}
+
+/* ---- Mipmaps ----
+   The PowerVR mipmaps only square, twiddled textures: a texture of up to MIP_MAX a side is
+   made square, then halved down to 1x1. Its shorter side fills the square as it is read past
+   its edge (repeated, clamped or mirrored: stretch_axis), the coordinates then for the square
+   (u = s / side: the same texels, and the levels are those of the texture as it is drawn);
+   clamped and mirrored, it is stretched, interpolated linearly (drawn larger it looks as the
+   bilinear filter made it look). VRAM holds the levels from
+   the smallest up, the 1x1 at 6 bytes in (16-bit texels). A level's texel is the average of
+   four, weighted by their alpha (a transparent texel's colour does not darken the edge of a
+   cut-out); ARGB1555's one bit of alpha is set where the average is at least a half, so a
+   cut-out keeps its coverage. */
+#define MIP_MAX 256
+
+/* In sBuf, past the image (at most MIP_MAX squared texels): the levels as VRAM will hold
+   them, and a level being made (A, R, G, B a texel) */
+#define sMipOut (sBuf + MIP_MAX * MIP_MAX)
+#define sLevel ((u8 *) (sBuf + 4 * MIP_MAX * MIP_MAX))
+
+/* The levels' offsets in texels: the 2^n square at 3 + (4^n - 1) / 3 */
+static u32 mip_offset(int n) {
+    return 3 + ((1u << (2 * n)) - 1) / 3;
+}
+
+static u32 twiddle_bits(u32 v) {
+    u32 r = 0;
+    int i;
+
+    for (i = 0; i < 10; i++) {
+        r |= ((v >> i) & 1) << (2 * i);
+    }
+    return r;
+}
+
+/* Channel conversions by table (the SH-4 divides integers in software): 5 and 4 bits to 8,
+   8 to 5 and 4 rounded */
+static u8 s5to8[32], s8to5[256], s8to4[256];
+
+static void mip_tables(void) {
+    int i;
+
+    for (i = 0; i < 32; i++) {
+        s5to8[i] = (u8) (i * 255 / 31);
+    }
+    for (i = 0; i < 256; i++) {
+        s8to5[i] = (u8) ((i * 31 + 127) / 255);
+        s8to4[i] = (u8) ((i * 15 + 127) / 255);
+    }
+}
+
+static inline void unpack8(u16 px, int is1555, u8 *c) {
+    if (is1555) {
+        c[0] = (px & 0x8000) ? 255 : 0;
+        c[1] = s5to8[(px >> 10) & 31], c[2] = s5to8[(px >> 5) & 31], c[3] = s5to8[px & 31];
+    } else {
+        c[0] = (u8) ((px >> 12) * 17), c[1] = (u8) (((px >> 8) & 15) * 17);
+        c[2] = (u8) (((px >> 4) & 15) * 17), c[3] = (u8) ((px & 15) * 17);
+    }
+}
+
+static inline u16 pack_px(const u8 *c, int is1555) {
+    if (is1555) {
+        return (u16) ((c[0] ? 0x8000 : 0) | s8to5[c[1]] << 10 | s8to5[c[2]] << 5 | s8to5[c[3]]);
+    }
+    return (u16) (s8to4[c[0]] << 12 | s8to4[c[1]] << 8 | s8to4[c[2]] << 4 | s8to4[c[3]]);
+}
+
+/* Four texels' blend into out (A, R, G, B), the weights in 1/65536 summing to 65536: the
+   colours weighted by alpha too where the alphas differ */
+static inline __attribute__((always_inline)) void blend4(const u8 *c0, const u8 *c1, const u8 *c2, const u8 *c3, const u32 *wt, int is1555,
+                          u8 *out) {
+    const u32 w0 = wt[0], w1 = wt[1], w2 = wt[2], w3 = wt[3];
+    u32 a;
+    int j;
+
+    if (c0[0] == c1[0] && c0[0] == c2[0] && c0[0] == c3[0]) {
+        out[0] = c0[0];
+        for (j = 1; j < 4; j++) {
+            out[j] = (u8) ((w0 * c0[j] + w1 * c1[j] + w2 * c2[j] + w3 * c3[j] + 32768) >> 16);
+        }
+        return;
+    }
+    a = w0 * c0[0] + w1 * c1[0] + w2 * c2[0] + w3 * c3[0];
+    if (a == 0) {
+        for (j = 1; j < 4; j++) {
+            out[j] = (u8) ((w0 * c0[j] + w1 * c1[j] + w2 * c2[j] + w3 * c3[j] + 32768) >> 16);
+        }
+    } else {
+        /* by the alphas' products (8-bit), and one reciprocal (no integer division) */
+        const u32 p0 = (w0 * c0[0] + 128) >> 8, p1 = (w1 * c1[0] + 128) >> 8, p2 = (w2 * c2[0] + 128) >> 8,
+                  p3 = (w3 * c3[0] + 128) >> 8;
+        const float inv = 1.0f / (float) (p0 + p1 + p2 + p3);
+
+        for (j = 1; j < 4; j++) {
+            out[j] = (u8) ((float) (p0 * c0[j] + p1 * c1[j] + p2 * c2[j] + p3 * c3[j]) * inv + 0.5f);
+        }
+    }
+    out[0] = is1555 ? (a >= 8355840u ? 255 : 0) : (u8) ((a + 32768) >> 16); /* 1555: from a half */
+}
+
+/* A coordinate past the edge: repeated, or clamped (mirrored: its edge texel is next too) */
+static int edge_wrap(int v, int n, int clamp) {
+    if (clamp) {
+        return v < 0 ? 0 : v >= n ? n - 1 : v;
+    }
+    return v & (n - 1);
+}
+
+/* For each of the square's columns (or rows): the two source texels it is interpolated
+   between and the second's weight (1/65536). A side shorter than the square's (n of side)
+   fills it as the PowerVR reads past it (the coordinates are then for the square): repeated,
+   its last texel repeated (clamped), or mirrored copies in turn (an even number of them: the
+   PowerVR's flip at the square's edge continues them); clamped and mirrored, stretched */
+static void stretch_axis(int n, int side, int clamp, int mirror, u16 *a, u16 *b, u32 *f) {
+    int i;
+
+    for (i = 0; i < side; i++) {
+        if (n == side || !(clamp && mirror)) {
+            const int j = n == side ? i : clamp ? (i < n ? i : n - 1) : mirror && (i / n & 1) ? n - 1 - (i & (n - 1))
+                                                                                                 : i & (n - 1);
+
+            a[i] = b[i] = (u16) j, f[i] = 0;
+        } else {
+            /* (i + 0.5) * n / side - 0.5, in 1/65536 */
+            const s32 p = (s32) (((2 * i + 1) * n * 32768) / side) - 32768;
+            const s32 i0 = p >> 16;
+
+            a[i] = (u16) edge_wrap(i0, n, 1), b[i] = (u16) edge_wrap(i0 + 1, n, 1);
+            f[i] = (u32) (p - i0 * 65536);
+        }
+    }
+}
+
+/* The w x h image in buf as a side x side mipmapped texture in VRAM (side: the larger) */
+static void convert_mip(const DcTexKey *k, const u16 *buf, u16 w, u16 h, pvr_ptr_t vram, u16 side, int is1555) {
+    static u32 tw[MIP_MAX], fx[MIP_MAX], fy[MIP_MAX];
+    static u16 xa[MIP_MAX], xb[MIP_MAX], ya[MIP_MAX], yb[MIP_MAX];
+    static const u32 q[4] = { 16384, 16384, 16384, 16384 };
+    int n = 0, top, x, y, s;
+    u16 *out;
+
+    if (tw[1] == 0) {
+        for (x = 0; x < MIP_MAX; x++) {
+            tw[x] = twiddle_bits((u32) x);
+        }
+        mip_tables();
+    }
+    while ((1 << n) < side) {
+        n++;
+    }
+    top = n;
+    out = sMipOut + mip_offset(n);
+    /* the top level: the image made square (repeated or stretched) */
+    stretch_axis(w, side, k->edge & 1, k->edge & 8, xa, xb, fx);
+    stretch_axis(h, side, k->edge & 2, k->edge & 16, ya, yb, fy);
+    if ((k->edge & 9) != 9 && (k->edge & 18) != 18) {
+        for (y = 0; y < side; y++) {
+            const u16 *r = &buf[ya[y] * w];
+
+            for (x = 0; x < side; x++) {
+                const u16 px = r[xa[x]];
+
+                unpack8(px, is1555, &sLevel[(y * side + x) * 4]);
+                out[tw[y] | tw[x] << 1] = px;
+            }
+        }
+    } else {
+        for (y = 0; y < side; y++) {
+            const u16 *ra = &buf[ya[y] * w], *rb = &buf[yb[y] * w];
+            const u32 ay = fy[y];
+
+            for (x = 0; x < side; x++) {
+                u8 *o = &sLevel[(y * side + x) * 4];
+                const u32 ax = fx[x];
+                u32 wt[4];
+                u8 c[4][4];
+
+                unpack8(ra[xa[x]], is1555, c[0]), unpack8(ra[xb[x]], is1555, c[1]);
+                unpack8(rb[xa[x]], is1555, c[2]), unpack8(rb[xb[x]], is1555, c[3]);
+                /* 16 x 16 bits: the weights' products, rounded to 1/65536 (the remainder on the first) */
+                wt[1] = (ax * (65536 - ay) + 32768) >> 16;
+                wt[2] = ((65536 - ax) * ay + 32768) >> 16;
+                wt[3] = (ax * ay + 32768) >> 16;
+                wt[0] = 65536 - wt[1] - wt[2] - wt[3];
+                blend4(c[0], c[1], c[2], c[3], wt, is1555, o);
+                out[tw[y] | tw[x] << 1] = pack_px(o, is1555);
+            }
+        }
+    }
+    /* each level from the one above, in place (a texel is written past where it is read) */
+    for (s = side / 2; s >= 1; s /= 2) {
+        n--;
+        out = sMipOut + mip_offset(n);
+        for (y = 0; y < s; y++) {
+            const u8 *r0 = &sLevel[(2 * y) * 2 * s * 4], *r1 = r0 + 2 * s * 4;
+
+            for (x = 0; x < s; x++) {
+                u8 o[4];
+
+                blend4(r0 + 8 * x, r0 + 8 * x + 4, r1 + 8 * x, r1 + 8 * x + 4, q, is1555, o);
+                memcpy(&sLevel[(y * s + x) * 4], o, 4);
+                out[tw[y] | tw[x] << 1] = pack_px(o, is1555);
+            }
+        }
+    }
+    sMipOut[0] = sMipOut[1] = sMipOut[2] = 0;
+    /* whole blocks of 32 bytes (the store queues'): the chain's size rounded up, as allocated */
+    pvr_txr_load(sMipOut, vram, (mip_offset(top) * 2 + (u32) side * side * 2 + 31) & ~31u);
+}
+
+/* The side of the square a texture of w x h is mipmapped as; 0: not mipmapped */
+static u16 mip_side(const DcTexKey *k, u16 w, u16 h) {
+    const u16 side = w > h ? w : h;
+
+    return (k->edge & 4) || side > MIP_MAX ? 0 : side;
+}
+
+static u32 tex_bytes(u16 w, u16 h, u16 side) {
+    int n = 0;
+
+    if (side == 0) {
+        return (u32) w * h * 2;
+    }
+    while ((1 << n) < side) {
+        n++;
+    }
+    return ((mip_offset(n) + (u32) side * side) * 2 + 31) & ~31u; /* whole blocks of 32 bytes */
+}
+
+/* The source into VRAM: w x h, or mipmapped as a square of side */
+static void convert(const DcTexKey *k, pvr_ptr_t vram, u16 w, u16 h, u16 side) {
+    base_image(k, sBuf, w, h);
+    if (side != 0) {
+        convert_mip(k, sBuf, w, h, vram, side, pvr_format(k) == PVR_TXRFMT_ARGB1555);
+        return;
     }
     pvr_txr_load(sBuf, vram, (size_t) w * h * 2);
 }
@@ -563,6 +802,12 @@ static int dc_tex_get2(const DcTexKey *k, DcTex *out) {
         kk.n64words2 = in_c_data(kk.src2);
         kk.be2 = !kk.n64words2 && in_be(kk.src2);
     }
+    {
+        /* the edges matter only to a side stretched for mipmaps */
+        const u16 w = pow2(kk.w), h = pow2(kk.h), side = mip_side(&kk, w, h);
+
+        kk.edge &= (u8) (4 | (side != 0 && w < side ? 9 : 0) | (side != 0 && h < side ? 18 : 0));
+    }
     k = &kk;
     (void) i;
     e = hash_find(k);
@@ -575,14 +820,14 @@ static int dc_tex_get2(const DcTexKey *k, DcTex *out) {
         dc_tex_sum_us += DC_TEX_T() - t;
         if (sum != e->sum) {
             t = DC_TEX_T();
-            convert(k, e->vram, e->w, e->h);
+            convert(k, e->vram, e->w, e->h, e->side);
             dc_tex_convs++;
             dc_tex_conv_us += DC_TEX_T() - t;
             e->sum = sum;
         }
     }
     if (e == NULL) {
-        const u16 w = pow2(k->w), h = pow2(k->h);
+        const u16 w = pow2(k->w), h = pow2(k->h), side = mip_side(k, w, h);
         static int logged;
         pvr_ptr_t vram;
 
@@ -594,7 +839,7 @@ static int dc_tex_get2(const DcTexKey *k, DcTex *out) {
         if (sBuf == NULL && (sBuf = memalign(32, 1024 * 1024 * 2)) == NULL) {
             return 0;
         }
-        if (sCount == CACHE_SIZE || (vram = pvr_mem_malloc((size_t) w * h * 2)) == NULL) {
+        if (sCount == CACHE_SIZE || (vram = pvr_mem_malloc(tex_bytes(w, h, side))) == NULL) {
             if (!sFlush) dc_tex_flushes++;
             sFlush = 1; /* full: emptied at the next frame */
             return 0;
@@ -602,7 +847,7 @@ static int dc_tex_get2(const DcTexKey *k, DcTex *out) {
         {
             const uint64_t t = DC_TEX_T();
 
-            convert(k, vram, w, h);
+            convert(k, vram, w, h, side);
             dc_tex_convs++;
             dc_tex_conv_us += DC_TEX_T() - t;
         }
@@ -614,6 +859,7 @@ static int dc_tex_get2(const DcTexKey *k, DcTex *out) {
         e->vram = vram;
         e->w = w;
         e->h = h;
+        e->side = side;
         e->fmt = pvr_format(k);
         /* Texels that can change in place: neither the program's data, nor a model file, nor
            a texture the game decompressed (reported, and its reuse too): e.g. the blood
@@ -623,9 +869,12 @@ static int dc_tex_get2(const DcTexKey *k, DcTex *out) {
     }
     e->used = sFrame;
     out->vram = e->vram;
-    out->w = e->w;
-    out->h = e->h;
-    out->fmt = e->fmt | PVR_TXRFMT_NONTWIDDLED;
+    /* a repeating side repeated across the mipmapped square: the coordinates for the square */
+    out->w = e->side != 0 && (e->key.edge & 9) != 9 ? e->side : e->w;
+    out->h = e->side != 0 && (e->key.edge & 18) != 18 ? e->side : e->h;
+    out->vw = e->side != 0 ? e->side : e->w;
+    out->vh = e->side != 0 ? e->side : e->h;
+    out->fmt = e->fmt | (e->side != 0 ? 1u << 31 /* mipmapped (twiddled) */ : PVR_TXRFMT_NONTWIDDLED);
     out->dynamic = e->dynamic;
     return 1;
 }

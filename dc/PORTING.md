@@ -327,7 +327,7 @@ Points to check:
     | RGBA32, IA4/8/16, I4/8 | ARGB4444 |
     | CI4/CI8 | ARGB1555, through their palette |
 
-    Power-of-two sizes, the extra filled from the edge.
+    Power-of-two sizes, the extra filled from the edge; mipmapped up to 256 (below).
   - **Cache:** in VRAM, keyed by source, format and size, emptied at the next frame when full.
   - **Modes:** wrap/mirror/clamp map to the PVR's repeat/flip/clamp; texels are modulated by
     the vertex colour.
@@ -440,6 +440,37 @@ Intro sequence and stability:
   `dc_tex.c` noted or converted in the pool's free space is dropped (`dc_tex_forget`).
 - **Small textures:** a power-of-two texture under the PVR's minimum size (8) is repeated,
   not padded with its edge, so tiled textures keep their period.
+- **Mipmaps** (`dc_tex.c`, "Mipmaps"): textures of up to 256 a side, drawn in 3D, are
+  mipmapped: far ground and walls no longer shimmer and crawl as the view moves. The N64's
+  sampler read the full-size texture at any distance.
+  - The PVR mipmaps only square, twiddled textures. A non-square one (most of GoldenEye's:
+    the ground at Dam is 64x32) fills the square along its shorter side as the tile reads
+    past that edge (`stretch_axis`): repeated, its last texel repeated (clamped), or
+    mirrored copies in turn (an even number: the PVR's own flip at the square's edge goes on
+    with them). The coordinates are then for the square (`DcTex.w`, `h`: u = s / side reads
+    the same texels), and the levels are those of the texture as drawn. Clamped and mirrored
+    both: stretched, interpolated linearly, the coordinates those of w x h. The key's `edge`
+    bits (clamped, mirrored, by axis) keep apart the same texels read in different ways.
+  - Each level is the average of four texels of the one above, weighted by their alpha (a
+    transparent texel's colour does not darken a cut-out's edge); ARGB1555's one bit of
+    alpha is kept where the average reaches a half, so cut-outs keep their coverage.
+  - Layout: the levels from 1x1 up, the 1x1 at 6 bytes in; the header's mode 3 bit 31 (in
+    the format word: KOS ORs it in). `DcTex` gives the size the coordinates are for (`w`,
+    `h`) and the size in VRAM for the header (`vw`, `vh`).
+  - Not mipmapped: 2D rectangles and row-by-row images (drawn at their size or larger),
+    textures over 256.
+  - **The upload is rounded up to 32 bytes:** `pvr_txr_load` copies whole store-queue blocks
+    and drops the rest. A 64x64 chain is 10928 bytes: its last 16 (the bottom right corner of
+    the top level, in twiddled order) kept what VRAM held before, a freed texture's texels,
+    and the tiled ground showed dark spots.
+  - Cost: Dam's frame rate the same (29.6-29.7 fps); a third more VRAM a texture, twice for
+    a 2:1 one. A new texture's conversion takes about twice as long as unmipmapped (the
+    image is read once as before, then the square and the levels: about as long again).
+    At first it took seven times as long, a hitch as new textures came into view (8-50 ms
+    for a 64x32 or 128x32, 15 fps for a moment): the non-square ones were all stretched
+    (four texels interpolated a texel), the channels converted with integer divisions (in
+    software on the SH-4) and floats. Now by tables and fixed point, the alphas' weighted
+    average by one float reciprocal, and filled rather than stretched.
 - **Self-hangs:** the game's empty endless loops on bad data (`ob.c`, `zlib.c`, `image.c`)
   call `dc_hang`, which logs where and sleeps instead of starving every thread.
 - **Console log:** `run_and_shoot.sh` runs Flycast under a pseudo-terminal
@@ -549,6 +580,13 @@ Intro sequence and stability:
   records by type as the game's sizepropdef sizes them, intro commands by type). Checked
   offline against all 34 setup files in the ROM. A demo's header (ramromreplay.c) is
   converted the same way (its recorded input is bytes): its stage was read byte-swapped.
+  Two record types the decomp declares only as placeholders were converted as words, but
+  the game reads them by halves and bytes: an objective (`objective_entry`: the text id the
+  half at 0xA, the minimum difficulty the byte at 0xF, a flag at 0xE) and a watch briefing
+  page (`watchMenuObjectiveText`: the text id at 0xA). Swapped as words, the text ids read 0
+  and every difficulty 0: the watch's objectives page listed A to D, all of them on any
+  difficulty, with no text, the letters drawn over each other; its briefing pages had none.
+  `gen_setup_layouts.py` lays both out by those fields.
 - **`init_path_table_links`:** the waypoint group loop walked through
   `validationGroupCursors[-3]`, outside a local array (an IDO stack layout trick); GCC made
   it a trap (abort). The cursor is `validationGroup` itself.
@@ -661,6 +699,10 @@ Every 120 frames the log reports the frame period and its parts (`gfx time`: the
 list's interpretation, the wait for the PowerVR, the lists' submission). Built with
 `DC_CFLAGS=-DDC_PERF_DETAIL=1`, it also splits the display list (texture lookups, colours,
 emission, vertices, raw RDP triangles, rectangles: the timers themselves cost a few ms).
+The screen's top left corner shows the frames a second over the last half second
+(`fps_overlay`, a 3x5 pixel font as untextured rectangles in the translucent list, at a
+depth in front of everything; green from 29.5, yellow from 20, red below);
+`DC_CFLAGS=-DDC_FPS=0` removes it.
 The PowerVR never held a frame up: the time went to the display list, on the CPU. On Dam's
 opening flyover (2,000-3,400 triangles) it took 90-200 ms a frame (4-9 fps), menus and the
 gun barrel 15-25 ms; the game's own frame ~15-18 ms.
