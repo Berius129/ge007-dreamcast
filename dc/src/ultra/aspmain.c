@@ -93,6 +93,50 @@ static void *dram(u32 addr) {
     return sink;
 }
 
+/* a[0..n-1] . b[0..n-1] with the SH-4's multiply-accumulate from memory */
+#define DOT(n)                                                                                            \
+    static inline s32 dot##n(const s16 *a, const s16 *b) {                                                \
+        s32 r;                                                                                            \
+                                                                                                          \
+        __asm__("clrmac\n\t.rept " #n "\n\tmac.w @%1+,@%2+\n\t.endr\n\tsts macl,%0"                         \
+                : "=r"(r), "+r"(a), "+r"(b)                                                               \
+                : "m"(*(const s16(*)[n]) a), "m"(*(const s16(*)[n]) b)                                    \
+                : "macl", "mach");                                                                        \
+        return r;                                                                                         \
+    }
+DOT(3)
+DOT(4)
+DOT(5)
+DOT(6)
+DOT(7)
+DOT(8)
+DOT(9)
+DOT(10)
+
+/* A predictor's 8 samples as dot products: sample j of a half-frame is row j . (p2, p1, x0..x7)
+   >> 11, the row (older[j], newer[j], newer[j-1] .. newer[0], 2048 for x[j]): the predictor's
+   order-2 coefficients, and the residuals before it fed through the newer one. Made from the
+   codebook (LOADADPCM bumps sBookGen) the first time a frame uses the predictor */
+static s16 sRows[16][8][10] __attribute__((aligned(4)));
+static u32 sRowsGen[16], sBookGen = 1;
+
+static void adpcm_rows(int p) {
+    const s16 *older = &A.book[p * 16], *newer = older + 8;
+    int j, k;
+
+    for (j = 0; j < 8; j++) {
+        s16 *r = sRows[p][j];
+
+        memset(r, 0, sizeof(sRows[p][j]));
+        r[0] = older[j], r[1] = newer[j];
+        for (k = 0; k < j; k++) {
+            r[2 + k] = newer[j - k - 1];
+        }
+        r[2 + j] = 2048;
+    }
+    sRowsGen[p] = sBookGen;
+}
+
 /* ADPCM: 9-byte frames (a header: scale and predictor; 16 4-bit residuals) to 16 samples, each
    predicted from the two before it with the codebook's order-2 coefficients. The 16 samples
    before the first frame (the state: zero, the loop's or the last call's) come out first:
@@ -117,6 +161,40 @@ static __attribute__((noinline)) void adpcm(u32 flags, u32 state_addr) {
         const s16 *older = &A.book[(head & 15) * 16], *newer = older + 8;
         int half, j, k;
 
+        if (__builtin_expect(shift <= 12, 1)) {
+            /* the residuals fit in 16 bits: the dot products (sRows) */
+            const s16(*rows)[10] = sRows[head & 15];
+
+            if (sRowsGen[head & 15] != sBookGen) {
+                adpcm_rows(head & 15);
+            }
+            for (half = 0; half < 2; half++) {
+                s16 v[10] __attribute__((aligned(4)));
+                s32 y[8];
+                u32 range;
+
+                v[0] = p2, v[1] = p1;
+                for (j = 0; j < 8; j += 2) {
+                    const u8 b = *in++;
+
+                    v[2 + j] = (s16) (((s8) b >> 4) << shift);
+                    v[3 + j] = (s16) (((s8) (b << 4) >> 4) << shift);
+                }
+                y[0] = dot3(rows[0], v) >> 11, y[1] = dot4(rows[1], v) >> 11;
+                y[2] = dot5(rows[2], v) >> 11, y[3] = dot6(rows[3], v) >> 11;
+                y[4] = dot7(rows[4], v) >> 11, y[5] = dot8(rows[5], v) >> 11;
+                y[6] = dot9(rows[6], v) >> 11, y[7] = dot10(rows[7], v) >> 11;
+                range = (u32) (y[0] + 32768) | (u32) (y[1] + 32768) | (u32) (y[2] + 32768) | (u32) (y[3] + 32768) |
+                        (u32) (y[4] + 32768) | (u32) (y[5] + 32768) | (u32) (y[6] + 32768) | (u32) (y[7] + 32768);
+                for (j = 0; j < 8; j++) {
+                    out[j] = __builtin_expect(range > 65535u, 0) ? sat16(y[j]) : (s16) y[j];
+                }
+                p2 = out[6], p1 = out[7];
+                out += 8;
+            }
+            count -= 32;
+            continue;
+        }
         for (half = 0; half < 2; half++) {
             s32 x[8];
 
@@ -158,22 +236,6 @@ typedef struct {
     s16 hist[4];
     u32 frac; /* 0.16 */
 } ResState;
-
-/* a[0..3] . b[0..3] with the SH-4's multiply-accumulate from memory */
-static inline s32 dot4(const s16 *a, const s16 *b) {
-    s32 r;
-
-    __asm__("clrmac\n\t"
-            "mac.w @%1+,@%2+\n\t"
-            "mac.w @%1+,@%2+\n\t"
-            "mac.w @%1+,@%2+\n\t"
-            "mac.w @%1+,@%2+\n\t"
-            "sts macl,%0"
-            : "=r"(r), "+r"(a), "+r"(b)
-            : "m"(*(const s16(*)[4]) a), "m"(*(const s16(*)[4]) b)
-            : "macl", "mach");
-    return r;
-}
 
 #define PHASES 256
 static s16 sCubic[PHASES][4]; /* 2.14 */
@@ -378,8 +440,11 @@ static __attribute__((noinline)) void interleave(u32 left, u32 right) {
 }
 
 #if DC_AUDIO_LOG
-/* debug: time per command type, reported every 30 tasks (a second) as microseconds a task */
+/* debug: time per command type, reported every 30 tasks (a second) as microseconds a task;
+   DC_AUDIO_LOG=2: the task's whole time instead (interrupts off: no other thread's), and how
+   many commands of each type */
 static uint64_t sCmdNs[16];
+static uint64_t sTaskNs; /* DC_AUDIO_LOG=2 */
 static u32 sCmdN[16], sTasks;
 
 static void report(void) {
@@ -392,9 +457,10 @@ static void report(void) {
     for (k = 0; k < 16; k++) {
         total += sCmdNs[k];
     }
-    dc_log("asp: %u us a task:", (unsigned int) (total / 1000 / sTasks));
+    dc_log("asp: %u us a task (whole: %u):", (unsigned int) (total / 1000 / sTasks), (unsigned int) (sTaskNs / 1000 / sTasks));
+    sTaskNs = 0;
     for (k = 0; k < 16; k++) {
-        if (sCmdNs[k] / 1000 / sTasks >= 10) {
+        if (sCmdNs[k] / 1000 / sTasks >= 10 || (DC_AUDIO_LOG == 2 && sCmdN[k] != 0)) {
             dc_log(" %s %u (%u)", names[k], (unsigned int) (sCmdNs[k] / 1000 / sTasks), (unsigned int) (sCmdN[k] / sTasks));
         }
     }
@@ -411,6 +477,12 @@ void dc_audio_run_task(OSTask *task) {
     u32 i;
     static int ready;
 
+#if DC_AUDIO_LOG == 2
+    /* the task's whole time, without interrupts */
+    const irq_mask_t irqs = irq_disable();
+    const uint64_t tTask = timer_ns_gettime64();
+#endif
+
     if (!ready) {
         cubic_init();
         ready = 1;
@@ -418,7 +490,7 @@ void dc_audio_run_task(OSTask *task) {
     for (i = 0; i < n; i++, w += 2) {
         const u32 w0 = w[0], w1 = w[1];
         const u32 flags = (w0 >> 16) & 0xFF;
-#if DC_AUDIO_LOG
+#if DC_AUDIO_LOG == 1
         const uint64_t t0 = timer_ns_gettime64();
 #endif
 
@@ -476,6 +548,7 @@ void dc_audio_run_task(OSTask *task) {
                     bytes = sizeof(A.book);
                 }
                 memcpy(A.book, dram(w1), bytes);
+                sBookGen++;
                 break;
             }
             case A_MIXER:
@@ -500,11 +573,17 @@ void dc_audio_run_task(OSTask *task) {
                 break;
             }
         }
-#if DC_AUDIO_LOG
+#if DC_AUDIO_LOG == 1
         sCmdNs[w0 >> 24 & 15] += timer_ns_gettime64() - t0;
+#endif
+#if DC_AUDIO_LOG
         sCmdN[w0 >> 24 & 15]++;
 #endif
     }
+#if DC_AUDIO_LOG == 2
+    sTaskNs += timer_ns_gettime64() - tTask;
+    irq_restore(irqs);
+#endif
 #if DC_AUDIO_LOG
     if (++sTasks == 30) {
         report();
