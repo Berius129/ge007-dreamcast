@@ -30,7 +30,7 @@
 #include <kos/timer.h>
 #include <dc/matrix.h>
 /* The display list's time by part (ns, summed between two reports; DC_PERF_DETAIL) */
-static uint64_t pfVtx, pfCol, pfTex, pfEmit, pfTri, pfTriN, pfHdr, pfRdp, pfRdpN, pfRect, pfRectN;
+static uint64_t pfVtx, pfRdp, pfRdpN, pfRect, pfRectN;
 #ifndef DC_PERF_DETAIL
 #define DC_PERF_DETAIL 0 /* 1: the display list's time by part (the timers cost time too) */
 #endif
@@ -153,6 +153,12 @@ static int sModelTop;
 static float sMvp[4][4] __attribute__((aligned(8))); /* mat_load's fmov.d */
 static int sMvpDirty;
 static Vert sVerts[32];
+/* Each loaded vertex's finished PowerVR vertex (screen position, depth, texture coordinates,
+   colours) and the polygon state it was made for (sPolyGen; 0: none): a vertex is a corner of
+   several triangles of its mesh, each of which worked it out again */
+static pvr_vertex_t sVertPv[16] __attribute__((aligned(32)));
+static u32 sVertPvGen[16];
+static u32 sPolyGen = 1; /* bumped by poly_setup */
 static float sVpScale[3], sVpTrans[3];
 static u32 sGeoMode, sPrim = 0xFFFFFFFF, sEnv = 0xFFFFFFFF, sFillColor, sCimg, sZimg;
 /* Bumped at every write to what the colours depend on (geometry and other modes, combiner,
@@ -218,6 +224,10 @@ typedef struct {
 } HdrKey;
 static HdrKey sLastKey[L_COUNT];
 static int sLastKeyValid[L_COUNT];
+static u32 sLastHdrId[L_COUNT]; /* triangle_fast's last header in the list (0: someone else's) */
+/* The room being recorded (see room_call), NULL if none */
+static struct RoomEntry *sRec;
+static void rec_tile_read(u32 tile, int tlut);
 
 static void emit(int list, const void *blk) {
     if (sBlockCount[list] < sListCaps[list]) {
@@ -263,6 +273,7 @@ static void emit_header(int list, const HdrKey *k) {
     emit(list, &hdr);
     sLastKey[list] = *k;
     sLastKeyValid[list] = 1;
+    sLastHdrId[list] = 0; /* someone else's: triangle_fast and room_replay set theirs after */
 }
 
 /* The list the RDP's render mode puts the next polygons in */
@@ -385,6 +396,8 @@ static u32 sCombState[6];
 static u8 sCombRgb[2][4], sCombAlpha[2][4];
 static int sCombTwo, sCombWhite, sCombCompiled;
 static int sCombShadeA; /* an input used is the shade's alpha */
+static int sCombShadeARgb; /* ... by the colour (not only the alpha) */
+static int sCombReadsPrim, sCombReadsEnv; /* an input used is the primitive's, environment's colour */
 static float sCombPrimF[4], sCombEnvF[4];
 
 static u8 rgb_slot(int pos, u32 code) {
@@ -460,13 +473,27 @@ static void combine_compile2(void) {
     sCombTwo = ((sOtherH >> 20) & 3) == 1;
     /* without shading the RDP's shade is white */
     sCombWhite = !(sGeoMode & GEO_SHADE) && !(sGeoMode & GEO_LIGHTING);
-    sCombShadeA = 0;
+    sCombShadeA = sCombShadeARgb = sCombReadsPrim = sCombReadsEnv = 0;
     for (cyc = 0; cyc < (sCombTwo ? 2 : 1); cyc++) {
+        int alphaShadeA = 0;
+
         for (pos = 0; pos < 4; pos++) {
+            const u8 r = sCombRgb[cyc][pos], al = sCombAlpha[cyc][pos];
+
+            sCombReadsPrim |= r == CS_PRIM || r == CS_PRIM_A || al == CS_PRIM_A;
+            sCombReadsEnv |= r == CS_ENV || r == CS_ENV_A || al == CS_ENV_A;
             sCombShadeA |= sCombRgb[cyc][pos] == CS_SHADE_A || sCombAlpha[cyc][pos] == CS_SHADE_A;
+            alphaShadeA |= sCombAlpha[cyc][pos] == CS_SHADE_A;
         }
+        for (pos = 0; pos < 4; pos++) {
+            /* the second cycle's COMB_ALPHA: the first's alpha */
+            sCombShadeARgb |= sCombRgb[cyc][pos] == CS_SHADE_A || (cyc == 1 && sCombRgb[1][pos] == CS_COMB_A &&
+                                                                  sCombShadeA);
+        }
+        (void) alphaShadeA;
     }
     sCombShadeA &= !sCombWhite;
+    sCombShadeARgb &= !sCombWhite;
     unpack(sPrim, sCombPrimF);
     unpack(sEnv, sCombEnvF);
 }
@@ -634,15 +661,19 @@ static void vertex_colors_fog(u32 one, u32 zero, int textured, float f, u32 *bas
 /* A list address as a pointer, or NULL if it does not point into RAM. Besides pointers and
    segmented addresses, the game passes physical ones (its K0_TO_PHYS: 0x0C...), the same
    form as segment 12's: physical when the game set no segment 12 */
+static u32 sRecSegs; /* the segments resolved while recording a room (see room_call) */
 static const void *resolve(u32 addr) {
     if ((addr & 0xFF000000) == 0x8C000000 || (addr & 0xFF000000) == 0xAC000000) {
         return (const void *) (addr | 0x80000000);
     }
     if ((addr & 0xFF000000) == 0x0C000000 && sSegments[12] == 0) {
+        sRecSegs |= 1u << 12;
         return (const void *) (addr | 0x80000000);
     }
     if (addr < 0x10000000) {
         const u32 p = sSegments[(addr >> 24) & 0x0F] + (addr & 0x00FFFFFF);
+
+        sRecSegs |= 1u << ((addr >> 24) & 0x0F);
 
         if ((p & 0xFF000000) == 0x8C000000) {
             return (const void *) p;
@@ -719,6 +750,7 @@ static void load_vertices2(const u32 *w0w1) {
         mat_trans_nodiv(x, y, z, w);
         o->x = x, o->y = y, o->z = z, o->w = w;
         o->clip_gen = 0; /* its outcode: when a triangle first needs it */
+        sVertPvGen[v0 + i] = 0;
         o->s = v->tc[0] * (1.0f / 32.0f) * sTexScaleS;
         o->t = v->tc[1] * (1.0f / 32.0f) * sTexScaleT;
         if (sGeoMode & GEO_LIGHTING) {
@@ -788,6 +820,13 @@ static void tile_key(const Tile *tile, DcTexKey *out) {
         key.dxt = sTmemDxt[tile->tmem & 511] & 0xFFF;
         key.fmt = tile->fmt;
         key.siz = tile->siz;
+        if (sRec != NULL) {
+            const u32 tlut_mode = (sOtherH >> 14) & 3;
+
+            rec_tile_read((u32) (tile - sTiles), (tile->fmt == 2 || (tlut_mode >= 2 && tile->siz <= 1)) && sTlut != NULL
+                                                     ? (int) (tile->siz == 0 ? (tile->palette * 16) & 255 : 0)
+                                                     : -1);
+        }
         key.w = ((tile->lrs - tile->uls) >> 2) + 1;
         key.h = ((tile->lrt - tile->ult) >> 2) + 1;
         if (sTmemStride[tile->tmem & 511] != 0) {
@@ -829,6 +868,7 @@ static int combiner_texel_product(void) {
    the vertex, triangle and matrix commands and the like): tile_texture's last answer stands
    while it, the tile and the texture cache's own generation stay the same */
 static u32 sTexState = 1;
+static DcTexKey sTexKey; /* the key of tile_texture's last texture */
 
 static int tile_texture2(const Tile *tile, DcTex *tex, HdrKey *hk);
 
@@ -838,11 +878,13 @@ static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
     static int lastOk;
     static DcTex lastTex;
     static HdrKey lastHk;
+    static DcTexKey lastKey;
     const u32 gen = dc_tex_generation();
 
     if (tile == lastTile && lastState == sTexState && lastGen == gen) {
         if (lastOk) {
             *tex = lastTex;
+            sTexKey = lastKey;
             hk->vram = lastHk.vram, hk->fmt = lastHk.fmt, hk->w = lastHk.w, hk->h = lastHk.h;
             hk->flip = lastHk.flip, hk->clamp = lastHk.clamp;
         } else {
@@ -855,6 +897,7 @@ static int tile_texture(const Tile *tile, DcTex *tex, HdrKey *hk) {
     if (lastOk) {
         lastTex = *tex;
         lastHk = *hk;
+        lastKey = sTexKey;
     }
     return lastOk;
 }
@@ -890,6 +933,7 @@ static int tile_texture2(const Tile *tile, DcTex *tex, HdrKey *hk) {
     }
     {
         if (dc_tex_get(&key, tex)) {
+            sTexKey = key;
             hk->vram = tex->vram;
             hk->fmt = tex->fmt;
             hk->w = tex->w;
@@ -909,23 +953,163 @@ static int tile_texture2(const Tile *tile, DcTex *tex, HdrKey *hk) {
    plane). Besides cutting what the scissor leaves out (GoldenEye's letterboxed views), it keeps
    the PowerVR from the enormous screen coordinates of vertices close to the eye, which it does
    not take (the polygon is lost or drawn wrongly). Each function: the vertex's distance to the
-   plane, >= 0 inside. */
-#define CLIP_PLANES 5
+   plane, >= 0 inside.
+   While the scissor is the whole screen, the screen's edges only drop what is wholly outside
+   one: the PowerVR draws the part on screen of a polygon past them, and clipping (a tenth of
+   the triangles at Dam, the most costly part of them) is done instead against a guard band,
+   the screen widened by its size on each side (planes 5 to 8), far enough for few triangles
+   to cross it and near enough for the coordinates to stay small.
+   GoldenEye's view is not the whole screen (its scissor leaves bars at the top and bottom): the
+   same goes for the main view's scissor, what is drawn past it hidden at the frame's end under
+   masks of the background colour (mask_outside), in front of the scene and behind the 2D
+   overlays. The main view: the previous frame's largest scissor, if what was drawn under the
+   others (the portals' scissors, inside it) did not reach out of it. Else (split screen, a
+   menu drawing past it) the scissor is clipped against. */
+#define CLIP_PLANES 9
 #define CLIP_MAX (3 + CLIP_PLANES)
+#define CLIP_SCREEN 0x01Fu /* near, and the scissor's edges */
+#define CLIP_GUARD 0x1E1u  /* near, and the guard band's edges */
+#define Z_MASK 900.0f      /* the masks' depth: in front of the scene, behind Z_2D */
+typedef struct {
+    float x0, y0, x1, y1;
+} ScRect;
+static float sGbX0, sGbY0, sGbX1, sGbY1;
+static u32 sClipMask = CLIP_SCREEN, sGbGen;
+static ScRect sMain;           /* the main view's scissor */
+static int sMainValid, sGuardUsed;
+static ScRect sTrackUnion, sTrackBig; /* this frame's scissors drawn under: their union, the largest */
+static int sTrackAny;
+static u32 sTrackGen;
+static u32 sBgArgb = 0xFF000000;
+#define MAX_CLEARS 8
+static struct {
+    ScRect r;
+    u32 argb;
+} sClears[MAX_CLEARS]; /* this frame's fills before the scene, inside their scissor */
+static int sClearN, sNoTrack;
 
-static float plane_dist(const Vert *v, int plane) {
+/* The guard band and the planes clipped against, for the clip state */
+static void clip_state(void) {
+    const float w = 640.0f / sScale, h = 480.0f / sScale;
+
+    sGbGen = sClipGen;
+    sGbX0 = -w, sGbY0 = -h, sGbX1 = 2.0f * w, sGbY1 = 2.0f * h;
+    sClipMask = sMainValid && sScX0 >= sMain.x0 && sScY0 >= sMain.y0 && sScX1 <= sMain.x1 && sScY1 <= sMain.y1
+                    ? CLIP_GUARD
+                    : CLIP_SCREEN;
+}
+
+/* Something is drawn under the scissor: the frame's union and largest */
+static void track_scissor2(void) {
+    const ScRect r = { sScX0, sScY0, sScX1, sScY1 };
+
+    sTrackGen = sClipGen;
+    if (!sTrackAny) {
+        sTrackUnion = sTrackBig = r;
+        sTrackAny = 1;
+        return;
+    }
+    sTrackUnion.x0 = r.x0 < sTrackUnion.x0 ? r.x0 : sTrackUnion.x0;
+    sTrackUnion.y0 = r.y0 < sTrackUnion.y0 ? r.y0 : sTrackUnion.y0;
+    sTrackUnion.x1 = r.x1 > sTrackUnion.x1 ? r.x1 : sTrackUnion.x1;
+    sTrackUnion.y1 = r.y1 > sTrackUnion.y1 ? r.y1 : sTrackUnion.y1;
+    if ((r.x1 - r.x0) * (r.y1 - r.y0) > (sTrackBig.x1 - sTrackBig.x0) * (sTrackBig.y1 - sTrackBig.y0)) {
+        sTrackBig = r;
+    }
+}
+#define track_scissor()                                                                                   \
+    do {                                                                                                  \
+        if (sTrackGen != sClipGen) {                                                                      \
+            track_scissor2();                                                                             \
+        }                                                                                                 \
+    } while (0)
+
+static int rect_within(const ScRect *in, const ScRect *out) {
+    return in->x0 >= out->x0 && in->y0 >= out->y0 && in->x1 <= out->x1 && in->y1 <= out->y1;
+}
+
+static void emit(int list, const void *blk);
+static void emit_header(int list, const HdrKey *k);
+
+/* The frame's end: the masks over what is outside the main view, if the guard band was used
+   for it and nothing else was drawn out of it; then the next frame's main view */
+static void mask_rect(ScRect r, const ScRect *clip, float z, u32 argb) {
+    int k;
+
+    r.x0 = r.x0 > clip->x0 ? r.x0 : clip->x0, r.y0 = r.y0 > clip->y0 ? r.y0 : clip->y0;
+    r.x1 = r.x1 < clip->x1 ? r.x1 : clip->x1, r.y1 = r.y1 < clip->y1 ? r.y1 : clip->y1;
+    if (r.x1 <= r.x0 || r.y1 <= r.y0) {
+        return;
+    }
+    for (k = 0; k < 4; k++) {
+        pvr_vertex_t pv;
+
+        pv.flags = k == 3 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+        pv.x = ((k & 1) ? r.x1 : r.x0) * sScale;
+        pv.y = ((k & 2) ? r.y1 : r.y0) * sScale;
+        pv.z = z;
+        pv.u = pv.v = 0.0f;
+        pv.argb = argb | 0xFF000000;
+        pv.oargb = 0;
+        emit(L_OP, &pv);
+    }
+}
+
+/* The frame's end: the masks over what is outside the main view, if the guard band was used
+   for it and nothing else was drawn out of it: the background colour, then the clears (fills
+   before the scene: GoldenEye's black bars) as they were drawn there; then the next frame's
+   main view */
+static void guard_frame_end(void) {
+    if (sGuardUsed && sMainValid && sTrackAny && rect_within(&sTrackUnion, &sMain)) {
+        const float w = 640.0f / sScale, h = 480.0f / sScale;
+        const ScRect m = sMain;
+        const ScRect r[4] = { { 0, 0, w, m.y0 }, { 0, m.y1, w, h }, { 0, m.y0, m.x0, m.y1 }, { m.x1, m.y0, w, m.y1 } };
+        HdrKey hk;
+        int i, c;
+
+        memset(&hk, 0, sizeof(hk));
+        hk.depthcmp = PVR_DEPTHCMP_GEQUAL;
+        hk.zwrite = 1;
+        emit_header(L_OP, &hk);
+        for (i = 0; i < 4; i++) {
+            mask_rect(r[i], &r[i], Z_MASK, sBgArgb);
+            for (c = 0; c < sClearN; c++) {
+                mask_rect(sClears[c].r, &r[i], Z_MASK + 1.0f + c, sClears[c].argb);
+            }
+        }
+    }
+    sMainValid = sTrackAny && rect_within(&sTrackUnion, &sTrackBig);
+    sMain = sTrackBig;
+    sTrackAny = 0;
+    sGuardUsed = 0;
+    sClearN = 0;
+}
+
+static inline float plane_dist4(float x, float y, float z, float w, int plane) {
     switch (plane) {
         case 0:
-            return v->z + v->w;
+            return z + w;
         case 1:
-            return v->x * sVpScale[0] + (sVpTrans[0] - sScX0) * v->w;
+            return x * sVpScale[0] + (sVpTrans[0] - sScX0) * w;
         case 2:
-            return (sScX1 - sVpTrans[0]) * v->w - v->x * sVpScale[0];
+            return (sScX1 - sVpTrans[0]) * w - x * sVpScale[0];
         case 3:
-            return (sVpTrans[1] - sScY0) * v->w - v->y * sVpScale[1];
+            return (sVpTrans[1] - sScY0) * w - y * sVpScale[1];
+        case 4:
+            return y * sVpScale[1] + (sScY1 - sVpTrans[1]) * w;
+        case 5:
+            return x * sVpScale[0] + (sVpTrans[0] - sGbX0) * w;
+        case 6:
+            return (sGbX1 - sVpTrans[0]) * w - x * sVpScale[0];
+        case 7:
+            return (sVpTrans[1] - sGbY0) * w - y * sVpScale[1];
         default:
-            return v->y * sVpScale[1] + (sScY1 - sVpTrans[1]) * v->w;
+            return y * sVpScale[1] + (sGbY1 - sVpTrans[1]) * w;
     }
+}
+
+static float plane_dist(const Vert *v, int plane) {
+    return plane_dist4(v->x, v->y, v->z, v->w, plane);
 }
 
 /* a + (b - a) * f, for a clipped vertex: position, texture coordinates and each colour channel */
@@ -948,9 +1132,6 @@ static void vert_lerp(Vert *out, const Vert *a, const Vert *b, float f) {
     out->argb = argb;
 }
 
-/* A convex polygon of 3 to CLIP_MAX vertices, inside the clip planes: culled as the RSP culls
-   its triangle (clipping does not change the winding), then drawn as one strip: p0 p1 pn-1 p2
-   pn-2 ... (zigzag over a convex polygon) */
 /* The depth of the next overlay polygon (see sDepthSeen); its header compared and written */
 static float overlay_z(HdrKey *hk, int list) {
     hk->depthcmp = PVR_DEPTHCMP_GEQUAL;
@@ -1011,12 +1192,15 @@ static struct {
     HdrKey hk; /* before the overlay depth and the offset colour */
     const Tile *tile;
     float fs, ft, os, ot, iw2, ih2;
+    DcTexKey texKey; /* the texture's, for a room's recording */
+    int texDynamic;
 } sPoly;
 
 static void poly_setup(void) {
     DcTex tex;
 
     sPoly.stateGen = sStateGen, sPoly.texState = sTexState, sPoly.texGen = dc_tex_generation();
+    sPolyGen++;
     sPoly.decal = (sOtherL & RM_ZMODE_MASK) == RM_ZMODE_DEC;
     /* Fog: the first cycle's blender is fog colour * shade alpha + the pixel * (1 - it) */
     sPoly.fog = ((sOtherL >> 30) & 3) == 3 && ((sOtherL >> 26) & 3) == 2;
@@ -1048,47 +1232,76 @@ static void poly_setup(void) {
             sPoly.ot = tile->ult / 4.0f;
             sPoly.iw2 = 1.0f / tex.w;
             sPoly.ih2 = 1.0f / tex.h;
+            sPoly.texKey = sTexKey;
+            sPoly.texDynamic = tex.dynamic;
         }
         sPoly.texMiss = sTexMisses != misses;
     }
+    vertex_colors_state(); /* for corner's vertex_colors */
 }
 
-static void draw_poly(const Vert *const *v, int n) {
-    pvr_vertex_t pv;
-    const Tile *tile;
+/* A corner's PowerVR vertex for the polygon state (sPoly, after poly_setup): its position on
+   screen, depth (1/w), texture coordinates, colours */
+static void corner(const Vert *p, pvr_vertex_t *pv) {
+    const float iw = 1.0f / p->w;
+    u32 base, offset;
+
+    vertex_colors(p->argb, sPoly.tile != NULL, sPoly.fog, &base, &offset);
+    pv->x = (p->x * iw * sVpScale[0] + sVpTrans[0]) * SCALE;
+    pv->y = (-p->y * iw * sVpScale[1] + sVpTrans[1]) * SCALE;
+    pv->z = sPoly.decal ? iw * DECAL_BIAS : iw;
+    if (sPoly.tile != NULL) {
+        pv->u = (p->s * sPoly.fs - sPoly.os) * sPoly.iw2;
+        pv->v = (p->t * sPoly.ft - sPoly.ot) * sPoly.ih2;
+    } else {
+        pv->u = pv->v = 0.0f;
+    }
+    if (sPoly.list == L_OP) {
+        base |= 0xFF000000;
+    } else if (sPoly.alphaScale != 1.0f) {
+        base = (base & 0x00FFFFFF) | ((u32) ((base >> 24) * sPoly.alphaScale) << 24);
+    }
+    pv->argb = base;
+    pv->oargb = offset;
+}
+
+/* Face culling as the RSP does it, on the screen-space winding (clipping does not change it).
+   The screen area of (x/w * a, y/w * b) is a * b * det(x y w) / (w0 w1 w2): its sign, without
+   divisions. 1: culled */
+static inline int culled(const Vert *p0, const Vert *p1, const Vert *p2) {
+    const float det = p0->x * (p1->y * p2->w - p2->y * p1->w) - p0->y * (p1->x * p2->w - p2->x * p1->w) +
+                      p0->w * (p1->x * p2->y - p2->x * p1->y);
+    const float area = -sVpScale[0] * sVpScale[1] * det * (p0->w * p1->w * p2->w);
+
+    return (DC_CULL_SIGN * area > 0.0f ? (sGeoMode & GEO_CULL_FRONT) : (sGeoMode & GEO_CULL_BACK)) != 0;
+}
+
+/* sPoly for the current state; pick_list's side effects as poly_setup left them */
+static inline void poly_current(void) {
+    if (sPoly.stateGen != sStateGen || sPoly.texState != sTexState || sPoly.texGen != dc_tex_generation()) {
+        poly_setup();
+    } else {
+        sBlendSrc = sPoly.blendSrc, sBlendDst = sPoly.blendDst, sAlphaScale = sPoly.alphaScale;
+        sTexMisses += sPoly.texMiss;
+    }
+}
+
+/* A convex polygon of 3 to CLIP_MAX corners (clipped, or not depth-tested: see sPend), drawn
+   as one strip: p0 p1 pn-1 p2 pn-2 ... (zigzag over a convex polygon). idx: the corners'
+   vertex buffer slots (their sVertPv), or NULL (clipped) */
+static void draw_poly(const Vert *const *v, const u8 *idx, int n) {
     HdrKey hk;
-    float fs, ft, os, ot, iw2, ih2;
-    u32 base[CLIP_MAX], offset[CLIP_MAX];
-    int decal, k, list, pend;
+    pvr_vertex_t own[CLIP_MAX];
+    pvr_vertex_t *pvs[CLIP_MAX];
+    int k, list, pend;
 
-    if (sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) {
-        /* Face culling as the RSP does it, on the screen-space winding. The screen area of
-           (x/w * a, y/w * b) is a * b * det(x y w) / (w0 w1 w2): its sign, without divisions */
-        const Vert *p0 = v[0], *p1 = v[1], *p2 = v[2];
-        const float det = p0->x * (p1->y * p2->w - p2->y * p1->w) - p0->y * (p1->x * p2->w - p2->x * p1->w) +
-                          p0->w * (p1->x * p2->y - p2->x * p1->y);
-        const float area = -sVpScale[0] * sVpScale[1] * det * (p0->w * p1->w * p2->w);
-
-        if (DC_CULL_SIGN * area > 0.0f ? (sGeoMode & GEO_CULL_FRONT) : (sGeoMode & GEO_CULL_BACK)) {
-            sTrisCulled++;
-            return;
-        }
+    if ((sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) && culled(v[0], v[1], v[2])) {
+        sTrisCulled++;
+        return;
     }
     sTris++;
-    {
-        const uint64_t t = PF_T();
-
-        if (sPoly.stateGen != sStateGen || sPoly.texState != sTexState || sPoly.texGen != dc_tex_generation()) {
-            poly_setup();
-        } else {
-            /* pick_list's side effects, as poly_setup left them */
-            sBlendSrc = sPoly.blendSrc, sBlendDst = sPoly.blendDst, sAlphaScale = sPoly.alphaScale;
-            sTexMisses += sPoly.texMiss;
-        }
-        pfTex += PF_T() - t;
-    }
-    list = sPoly.list, decal = sPoly.decal, tile = sPoly.tile, hk = sPoly.hk;
-    fs = sPoly.fs, ft = sPoly.ft, os = sPoly.os, ot = sPoly.ot, iw2 = sPoly.iw2, ih2 = sPoly.ih2;
+    poly_current();
+    list = sPoly.list, hk = sPoly.hk;
     pend = 0;
     if (hk.depthcmp != PVR_DEPTHCMP_ALWAYS) {
         if (sPendN != 0) {
@@ -1101,20 +1314,23 @@ static void draw_poly(const Vert *const *v, int n) {
         }
         pend = 1;
     }
-    {
-        const int fog = sPoly.fog;
-        const uint64_t t = PF_T();
+    for (k = 0; k < n; k++) {
+        const int j = (k & 1) ? (k + 1) / 2 : (k == 0 ? 0 : n - k / 2); /* the strip's order */
+        pvr_vertex_t *pv;
 
-        vertex_colors_state();
-        for (k = 0; k < n; k++) {
-            const Vert *p = v[(k & 1) ? (k + 1) / 2 : (k == 0 ? 0 : n - k / 2)];
-
-            vertex_colors(p->argb, tile != NULL, fog, &base[k], &offset[k]);
-            hk.spec |= offset[k] != 0;
+        if (idx != NULL) {
+            pv = &sVertPv[idx[j]];
+            if (sVertPvGen[idx[j]] != sPolyGen) {
+                corner(v[j], pv);
+                sVertPvGen[idx[j]] = sPolyGen;
+            }
+        } else {
+            pv = &own[k];
+            corner(v[j], pv);
         }
-        pfCol += PF_T() - t;
+        hk.spec |= pv->oargb != 0;
+        pvs[k] = pv;
     }
-    const uint64_t tEmit = PF_T();
     if (pend) {
         sPend[sPendN].hk = hk;
         sPend[sPendN].list = (u8) list;
@@ -1123,86 +1339,172 @@ static void draw_poly(const Vert *const *v, int n) {
         sPendN++;
     } else {
         emit_header(list, &hk);
+        sLastHdrId[list] = 0;
     }
-    pfHdr += PF_T() - tEmit;
     for (k = 0; k < n; k++) {
-        const Vert *p = v[(k & 1) ? (k + 1) / 2 : (k == 0 ? 0 : n - k / 2)];
-        const float iw = 1.0f / p->w;
-
-        pv.flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-        pv.x = (p->x * iw * sVpScale[0] + sVpTrans[0]) * SCALE;
-        pv.y = (-p->y * iw * sVpScale[1] + sVpTrans[1]) * SCALE;
-        pv.z = decal ? iw * DECAL_BIAS : iw;
-        pv.u = tile != NULL ? (p->s * fs - os) * iw2 : 0.0f;
-        pv.v = tile != NULL ? (p->t * ft - ot) * ih2 : 0.0f;
-        pv.argb = base[k];
-        if (list == L_OP) {
-            pv.argb |= 0xFF000000;
-        } else if (sAlphaScale != 1.0f) {
-            pv.argb = (pv.argb & 0x00FFFFFF) | ((u32) ((pv.argb >> 24) * sAlphaScale) << 24);
-        }
-        pv.oargb = offset[k];
+        pvs[k]->flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
         if (pend) {
-            sPendV[sPendVN++] = pv;
+            sPendV[sPendVN++] = *pvs[k];
         } else {
-            emit(list, &pv);
+            emit(list, pvs[k]);
         }
     }
-    pfEmit += PF_T() - tEmit;
 }
 
-/* A triangle of the vertex buffer, clipped against the clip planes (Sutherland-Hodgman, one
-   plane after another): up to CLIP_MAX vertices left, or none */
-static void triangle2(int a, int b, int c);
+/* The usual triangle: from the vertex buffer (slots a, b, c), inside the planes clipped against
+   and depth-tested. Its corners are the slots' PowerVR vertices (sVertPv, made once per
+   vertex and polygon state); the header goes out only when the polygon state, or the offset
+   colour's use, changed since the list's last one (sLastHdrId) */
+static void triangle_fast(int a, int b, int c) {
+    const Vert *p0 = &sVerts[a], *p1 = &sVerts[b], *p2 = &sVerts[c];
+    pvr_vertex_t *v0 = &sVertPv[a], *v1 = &sVertPv[b], *v2 = &sVertPv[c];
+    int list;
+    u32 id;
+
+    if ((sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) && culled(p0, p1, p2)) {
+        sTrisCulled++;
+        return;
+    }
+    poly_current();
+    if (sPoly.hk.depthcmp == PVR_DEPTHCMP_ALWAYS) {
+        const Vert *v[3] = { p0, p1, p2 };
+        const u8 idx[3] = { (u8) a, (u8) b, (u8) c };
+
+        draw_poly(v, idx, 3); /* the depth test off in the render mode: perhaps held back */
+        return;
+    }
+    sTris++;
+    if (sPendN != 0) {
+        overlay_flush(0); /* the untested triangles before were the scene's */
+    }
+    sDepthSeen = 1;
+    if (sVertPvGen[a] != sPolyGen) {
+        corner(p0, v0);
+        sVertPvGen[a] = sPolyGen;
+    }
+    if (sVertPvGen[b] != sPolyGen) {
+        corner(p1, v1);
+        sVertPvGen[b] = sPolyGen;
+    }
+    if (sVertPvGen[c] != sPolyGen) {
+        corner(p2, v2);
+        sVertPvGen[c] = sPolyGen;
+    }
+    list = sPoly.list;
+    id = sPolyGen * 2 + ((v0->oargb | v1->oargb | v2->oargb) != 0);
+    if (sLastHdrId[list] != id) {
+        HdrKey hk = sPoly.hk;
+
+        hk.spec = (u8) (id & 1);
+        emit_header(list, &hk);
+        sLastHdrId[list] = id;
+    }
+    if (sBlockCount[list] + 3 <= sListCaps[list]) {
+        typedef u32 __attribute__((may_alias)) Word;
+        Word *d = (Word *) &sBlocks[list][sBlockCount[list]];
+        int k;
+
+        v0->flags = v1->flags = PVR_CMD_VERTEX;
+        v2->flags = PVR_CMD_VERTEX_EOL;
+        for (k = 0; k < 3; k++, d += 8) {
+            const Word *s = (const Word *) (k == 0 ? v0 : k == 1 ? v1 : v2);
+
+            d[0] = s[0], d[1] = s[1], d[2] = s[2], d[3] = s[3];
+            d[4] = s[4], d[5] = s[5], d[6] = s[6], d[7] = s[7];
+        }
+        sBlockCount[list] += 3;
+    }
+}
+
+/* A vertex's outcode: bit p set if outside clip plane p (plane_dist's planes, written out) */
+static void outcode(Vert *p) {
+    const float sx = p->x * sVpScale[0], sy = p->y * sVpScale[1];
+
+    p->clip = (u32) (p->z + p->w < 0.0f) | (u32) (sx + (sVpTrans[0] - sScX0) * p->w < 0.0f) << 1 |
+              (u32) ((sScX1 - sVpTrans[0]) * p->w - sx < 0.0f) << 2 |
+              (u32) ((sVpTrans[1] - sScY0) * p->w - sy < 0.0f) << 3 |
+              (u32) (sy + (sScY1 - sVpTrans[1]) * p->w < 0.0f) << 4 |
+              (u32) (sx + (sVpTrans[0] - sGbX0) * p->w < 0.0f) << 5 |
+              (u32) ((sGbX1 - sVpTrans[0]) * p->w - sx < 0.0f) << 6 |
+              (u32) ((sVpTrans[1] - sGbY0) * p->w - sy < 0.0f) << 7 |
+              (u32) (sy + (sGbY1 - sVpTrans[1]) * p->w < 0.0f) << 8;
+    p->clip_gen = sClipGen;
+}
+
+static void triangle_clip(int a, int b, int c, u32 any);
+static void rec_triangle(int a, int b, int c);
+
+/* A triangle of the vertex buffer. Each corner's outcode, once per vertex and clip state:
+   wholly outside one of the scissor's planes is dropped, wholly inside the planes clipped
+   against (the usual case) drawn as it is, the rest clipped. The planes clipped against: the
+   guard band's for depth-tested polygons under the main view's scissor or one inside it (a
+   room's, its portal's outline on screen: past it, the room is behind nearer walls or seen
+   through another opening), else the scissor's */
 static void triangle(int a, int b, int c) {
-    const uint64_t t = PF_T();
+    Vert *p0, *p1, *p2;
+    u32 any;
+    int tested;
 
-    triangle2(a, b, c);
-    pfTri += PF_T() - t;
-    pfTriN++;
-}
-static void triangle2(int a, int b, int c) {
-    const Vert *v[3] = { &sVerts[a & 15], &sVerts[b & 15], &sVerts[c & 15] };
-    Vert store[2][CLIP_MAX];
-    const Vert *in[CLIP_MAX], *out[CLIP_MAX];
-    float d[CLIP_MAX];
-    int k, n = 3, plane, clipped = 0, buf = 0;
-    u32 any = 0, all = 0x1F;
-
-    /* Each corner's outcode, once per vertex and clip state: wholly inside (the usual case)
-       is drawn as it is, wholly outside one plane is dropped, only the rest is clipped */
-    for (k = 0; k < 3; k++) {
-        Vert *p = &sVerts[(k == 0 ? a : k == 1 ? b : c) & 15];
-
-        if (p->clip_gen != sClipGen) {
-            u32 code;
-
-            /* plane_dist's planes, written out */
-            const float sx = p->x * sVpScale[0], sy = p->y * sVpScale[1];
-
-            code = (u32) (p->z + p->w < 0.0f) | (u32) (sx + (sVpTrans[0] - sScX0) * p->w < 0.0f) << 1 |
-                   (u32) ((sScX1 - sVpTrans[0]) * p->w - sx < 0.0f) << 2 |
-                   (u32) ((sVpTrans[1] - sScY0) * p->w - sy < 0.0f) << 3 |
-                   (u32) (sy + (sScY1 - sVpTrans[1]) * p->w < 0.0f) << 4;
-            p->clip = code;
-            p->clip_gen = sClipGen;
-        }
-        any |= p->clip;
-        all &= p->clip;
-        in[k] = v[k];
+    a &= 15, b &= 15, c &= 15;
+    if (sRec != NULL) {
+        rec_triangle(a, b, c);
     }
-    if (all != 0) {
+    p0 = &sVerts[a], p1 = &sVerts[b], p2 = &sVerts[c];
+    if (sGbGen != sClipGen) {
+        clip_state();
+    }
+    if (p0->clip_gen != sClipGen) {
+        outcode(p0);
+    }
+    if (p1->clip_gen != sClipGen) {
+        outcode(p1);
+    }
+    if (p2->clip_gen != sClipGen) {
+        outcode(p2);
+    }
+    if (p0->clip & p1->clip & p2->clip & CLIP_SCREEN) {
         sTrisDropped++;
         return;
     }
-    if (any == 0) {
-        draw_poly(in, 3);
-        return;
+    any = p0->clip | p1->clip | p2->clip;
+    tested = (sGeoMode & GEO_ZBUFFER) && (sOtherL & RM_Z_CMP);
+    if (tested || !sDepthSeen) {
+        track_scissor(); /* not an overlay */
     }
+    if (tested && sClipMask == CLIP_GUARD) {
+        sGuardUsed = 1;
+        any &= CLIP_GUARD;
+    } else {
+        any &= CLIP_SCREEN;
+    }
+    if (any != 0) {
+        triangle_clip(a, b, c, any);
+    } else if (tested) {
+        triangle_fast(a, b, c);
+    } else {
+        const Vert *v[3] = { p0, p1, p2 };
+        const u8 idx[3] = { (u8) a, (u8) b, (u8) c };
+
+        draw_poly(v, idx, 3);
+    }
+}
+
+/* A triangle crossing the planes in `any`: clipped (Sutherland-Hodgman, one plane after
+   another), up to CLIP_MAX corners left, or none */
+static void triangle_clip(int a, int b, int c, u32 any) {
+    Vert store[2][CLIP_MAX];
+    const Vert *in[CLIP_MAX], *out[CLIP_MAX];
+    float d[CLIP_MAX];
+    int k, n = 3, plane, buf = 0;
+
+    in[0] = &sVerts[a], in[1] = &sVerts[b], in[2] = &sVerts[c];
     for (plane = 0; plane < CLIP_PLANES; plane++) {
         Vert *dst = store[buf]; /* the other buffer than the one in[] points into */
         int outside = 0, m = 0;
 
+        if (!(any & (1u << plane))) {
+            continue; /* every corner inside: so is every point of the polygon */
+        }
         for (k = 0; k < n; k++) {
             d[k] = plane_dist(in[k], plane);
             outside += d[k] < 0.0f;
@@ -1233,13 +1535,10 @@ static void triangle2(int a, int b, int c) {
             in[k] = out[k];
         }
         n = m;
-        clipped = 1;
         buf ^= 1;
     }
-    if (clipped) {
-        sTrisClipped++;
-    }
-    draw_poly(in, n);
+    sTrisClipped++;
+    draw_poly(in, NULL, n);
 }
 
 /* A fill colour (two RGBA5551 pixels) as ARGB8888 */
@@ -1295,6 +1594,9 @@ static void quad2(float x0, float y0, float x1, float y1, const Tile *tile, floa
     memset(&hk, 0, sizeof(hk));
     hk.depthcmp = PVR_DEPTHCMP_ALWAYS;
     hk.zwrite = 0;
+    if (!sDepthSeen && !sNoTrack) {
+        track_scissor(); /* at Z_2D, under the masks */
+    }
     overlay_flush(1); /* in the order drawn */
     z = sDepthSeen ? overlay_z(&hk, list) : Z_2D;
     hk.bsrc = (u8) sBlendSrc;
@@ -1484,6 +1786,10 @@ static void rdp_triangle(void) {
     pfRdpN++;
 }
 static void rdp_triangle2(void) {
+    if (sDepthSeen) {
+        /* before the scene: GoldenEye's sky, for the view (under the screen's scissor) */
+        track_scissor();
+    }
     const u32 *e = sRdp;
     RdpTri r;
     const int tile_idx = (e[0] >> 16) & 7;
@@ -1608,15 +1914,1325 @@ static void rdp_triangle2(void) {
     sTris++;
 }
 
+/* ---- Rooms: recorded once, replayed ----
+
+   A room's display lists (bg.c: its primary, opaque one and its secondary, translucent one) are
+   the same every frame while it stays loaded: only the matrix, the fog and the clip planes
+   they are drawn with change. bg.c tags each (ROOM_TAG, the room and which list) before
+   calling it. The first time, the list is walked as any other while its triangles are
+   recorded: per triangle its corners, each a room vertex (by address) and a material (the
+   polygon state poly_setup made: header, list, texture, the factors of its coordinates) with
+   what does not change from frame to frame worked out (texture coordinates, colours; under fog,
+   the colours before it). After that the list is not walked: its vertices are transformed, its
+   triangles tested, culled and sent from the recording (room_replay), and the state it leaves
+   behind set as it was left (the RDP's modes, tiles and TMEM, the vertex buffer).
+   A list is recorded only if what it does can be replayed (no matrix, light, scissor, fog
+   setting, rectangle or raw triangle in it, no lighting, every triangle depth-tested, no
+   colour that changes with the fog's shade alpha) and only uses the textures it loads itself.
+   A recording is dropped when its room is loaded or unloaded or a vertex of it is darkened (a
+   light shot: dc_gfx_room_forget), when the state the list starts in differs from the one it
+   was recorded in, and (a check) when a room vertex turns out to have changed. */
+#define DC_ROOM_LOG 0 /* debug: 1 logs why rooms are not recorded or replayed */
+#define ROOM_TAG 0xC0DC0000u /* G_NOOP's (0xC0) low bits: the tag; its w1: room * 2 + secondary */
+#define ROOM_KEYS 512
+#define ROOM_VBITS 12 /* the recording's hash tables: twice the most vertices, corners */
+#define ROOM_PBITS 13
+#define ROOM_MAX_V (1 << (ROOM_VBITS - 1))
+#define ROOM_MAX_P (1 << (ROOM_PBITS - 1))
+#define ROOM_MAX_T 4096
+#define ROOM_MAX_M 512
+#define ROOM_BUDGET (1536 * 1024) /* bytes of recordings kept */
+
+/* The state a room's list depends on and leaves behind */
+typedef struct {
+    u32 geo, otherL, otherH, combW0, combW1, prim, env, fogColor, fillColor;
+    int texOn, texTile;
+    float texScaleS, texScaleT;
+    Tile tiles[8];
+    const void *timg;
+    u32 timgRaw;
+    u8 timgFmt, timgSiz;
+    u16 timgWidth;
+    const u16 *tlut;
+    u32 seg[16];
+} RoomState;
+
+static void room_state_get(RoomState *r) {
+    memset(r, 0, sizeof(*r));
+    r->geo = sGeoMode, r->otherL = sOtherL, r->otherH = sOtherH, r->combW0 = sCombW0, r->combW1 = sCombW1;
+    r->prim = sPrim, r->env = sEnv, r->fogColor = sFogColor, r->fillColor = sFillColor;
+    r->texOn = sTexOn, r->texTile = sTexTile, r->texScaleS = sTexScaleS, r->texScaleT = sTexScaleT;
+    memcpy(r->tiles, sTiles, sizeof(sTiles));
+    r->timg = sTimg, r->timgRaw = sTimgRaw, r->timgFmt = sTimgFmt, r->timgSiz = sTimgSiz, r->timgWidth = sTimgWidth;
+    r->tlut = sTlut;
+    memcpy(r->seg, sSegments, sizeof(sSegments));
+}
+
+/* Which of that state a list writes, and which it reads before writing it (what it depends
+   on): geometry and other mode bits, and fields */
+enum { RF_COMB = 1, RF_PRIM = 2, RF_ENV = 4, RF_FOG = 8, RF_FILL = 16, RF_TEX = 32, RF_TIMG = 64, RF_TLUT = 128 };
+#define RF_TILE(i) (0x100u << ((i) & 7))    /* G_SETTILE's part of tile i */
+#define RF_TSIZE(i) (0x10000u << ((i) & 7)) /* G_SETTILESIZE's */
+typedef struct {
+    u32 geo, otherL, otherH, f, seg;
+} RoomMask;
+static RoomMask sRecW, sRecR;
+
+static void rec_write(u32 geo, u32 otherL, u32 otherH, u32 f) {
+    sRecW.geo |= geo, sRecW.otherL |= otherL, sRecW.otherH |= otherH, sRecW.f |= f;
+}
+
+static void rec_read(u32 geo, u32 otherL, u32 otherH, u32 f) {
+    sRecR.geo |= geo & ~sRecW.geo, sRecR.otherL |= otherL & ~sRecW.otherL;
+    sRecR.otherH |= otherH & ~sRecW.otherH, sRecR.f |= f & ~sRecW.f;
+}
+
+static int tile_equal(const Tile *a, const Tile *b, int size) {
+    if (size) {
+        return a->uls == b->uls && a->ult == b->ult && a->lrs == b->lrs && a->lrt == b->lrt;
+    }
+    return a->fmt == b->fmt && a->siz == b->siz && a->palette == b->palette && a->cms == b->cms &&
+           a->cmt == b->cmt && a->masks == b->masks && a->maskt == b->maskt && a->shifts == b->shifts &&
+           a->shiftt == b->shiftt && a->line == b->line && a->tmem == b->tmem;
+}
+
+/* The state now against the one recorded in, where the list depends on it: 0 if the same, else
+   which part differs (for the log) */
+static int room_state_differs(const RoomState *in, const RoomMask *d) {
+    int i;
+
+    if ((sGeoMode ^ in->geo) & d->geo) return 1;
+    if ((sOtherL ^ in->otherL) & d->otherL) return 2;
+    if ((sOtherH ^ in->otherH) & d->otherH) return 3;
+    if ((d->f & RF_COMB) && (sCombW0 != in->combW0 || sCombW1 != in->combW1)) return 4;
+    if ((d->f & RF_PRIM) && sPrim != in->prim) return 5;
+    if ((d->f & RF_ENV) && sEnv != in->env) return 6;
+    if ((d->f & RF_FOG) && sFogColor != in->fogColor) return 7;
+    if ((d->f & RF_TEX) && (sTexOn != in->texOn || sTexTile != in->texTile || sTexScaleS != in->texScaleS ||
+                            sTexScaleT != in->texScaleT)) return 8;
+    if ((d->f & RF_TIMG) && (sTimg != in->timg || sTimgFmt != in->timgFmt || sTimgSiz != in->timgSiz ||
+                             sTimgWidth != in->timgWidth)) return 9;
+    if ((d->f & RF_TLUT) && sTlut != in->tlut) return 10;
+    for (i = 0; i < 8; i++) {
+        if ((d->f & RF_TILE(i)) && !tile_equal(&sTiles[i], &in->tiles[i], 0)) return 16 + i;
+        if ((d->f & RF_TSIZE(i)) && !tile_equal(&sTiles[i], &in->tiles[i], 1)) return 24 + i;
+    }
+    for (i = 0; i < 16; i++) {
+        if ((d->seg & (1u << i)) && sSegments[i] != in->seg[i]) return 32 + i;
+    }
+    return 0;
+}
+
+/* What the list writes, set as it left it */
+static void room_state_apply(const RoomState *r, const RoomMask *w) {
+    int i;
+
+    sGeoMode = (sGeoMode & ~w->geo) | (r->geo & w->geo);
+    sOtherL = (sOtherL & ~w->otherL) | (r->otherL & w->otherL);
+    sOtherH = (sOtherH & ~w->otherH) | (r->otherH & w->otherH);
+    if (w->f & RF_COMB) sCombW0 = r->combW0, sCombW1 = r->combW1;
+    if (w->f & RF_PRIM) sPrim = r->prim;
+    if (w->f & RF_ENV) sEnv = r->env;
+    if (w->f & RF_FOG) sFogColor = r->fogColor;
+    if (w->f & RF_FILL) sFillColor = r->fillColor;
+    if (w->f & RF_TEX) sTexOn = r->texOn, sTexTile = r->texTile, sTexScaleS = r->texScaleS, sTexScaleT = r->texScaleT;
+    if (w->f & RF_TIMG) {
+        sTimg = r->timg, sTimgRaw = r->timgRaw, sTimgFmt = r->timgFmt, sTimgSiz = r->timgSiz, sTimgWidth = r->timgWidth;
+    }
+    if (w->f & RF_TLUT) sTlut = r->tlut;
+    for (i = 0; i < 8; i++) {
+        Tile *t = &sTiles[i];
+        const Tile *o = &r->tiles[i];
+
+        if (w->f & RF_TILE(i)) {
+            t->fmt = o->fmt, t->siz = o->siz, t->palette = o->palette, t->cms = o->cms, t->cmt = o->cmt;
+            t->masks = o->masks, t->maskt = o->maskt, t->shifts = o->shifts, t->shiftt = o->shiftt;
+            t->line = o->line, t->tmem = o->tmem;
+        }
+        if (w->f & RF_TSIZE(i)) {
+            t->uls = o->uls, t->ult = o->ult, t->lrs = o->lrs, t->lrt = o->lrt;
+        }
+    }
+    sStateGen++;
+    sTexState++;
+}
+
+typedef struct {
+    HdrKey hk;      /* spec 0 */
+    DcTexKey key;   /* the texture's (hk.vram NULL: none) */
+    u32 id;         /* the header's sLastHdrId, with its spec bit */
+    u32 fogColor;
+    float alphaScale;
+    u8 list, decal, fog, textured, cull, dynamic;
+} RoomMat;
+
+typedef struct {
+    float u, v;
+    u32 c0, c1; /* base and offset; under fog, the combiner's output at texels 1 and 0 */
+    u16 vtx, mat;
+} RoomPv;
+
+typedef struct {
+    u16 tmem;
+    u16 stride, dxt;
+    const void *src;
+} RoomTmem;
+
+/* A run of a recording's triangles and the box around their vertices (object space): a box
+   wholly outside the scissor drops them all, one wholly inside it spares their tests */
+#define ROOM_CHUNK 32
+typedef struct {
+    float lo[3], hi[3];
+    u16 first, count;
+} RoomChunk;
+
+typedef struct RoomEntry {
+    u32 key;
+    const u32 *dl;
+    int state; /* 0 empty, 1 ready, 2 failed (until retry) */
+    u32 retry, used, forgetGen, epoch, records, recordFrame;
+    RoomState in, out;
+    RoomMask dep, wr; /* what it depends on of `in`, what it writes of `out` */
+    int nv, np, nt, nm, ntmem, ntlut, nvtx, nc, anyFog;
+    RoomChunk *chunks;
+    float *planes;       /* each triangle's plane (object space: normal, offset), for culling */
+    const Vtx_t **vsrc;
+    u8 *vfog;            /* the vertex's shade alpha is the fog's (G_FOG when loaded) */
+    RoomPv *pv;
+    u16 *tris;           /* 3 corners each */
+    RoomMat *mats;
+    RoomTmem *tmem;
+    u16 *tlutIdx;
+    const u16 **tlutSrc;
+    const u32 **vtxCmds; /* the VTX commands that left the vertex buffer as the list left it */
+    u32 sum;             /* the vertices' contents (the check) */
+    u32 bytes;
+} RoomEntry;
+
+static RoomEntry sRooms[ROOM_KEYS];
+static volatile u32 sRoomForget[ROOM_KEYS / 2];
+static u32 sRoomBytes, sRoomFrame, sRoomCheck, sMatSerial;
+static int sRecDepth, sRecBad;
+#ifdef DC_ROOMS_OFF
+static int sRoomOff = 1;       /* debug: rooms walked as any list (DC_BENCH: its first pass) */
+#else
+static int sRoomOff;
+#endif
+static uint64_t sRoomNs, sRoomT0; /* debug (DC_BENCH): the time in rooms' lists */
+static int sRoomTimedDepth;
+static u32 sRoomCalls;
+static u32 sRoomStats[6];
+static u32 sRoomWhy[18], sRoomUnfinished; /* debug: recordings failed by reason (17: a command), never ended */     /* replays, records, failures, mismatches, forgets, check failures */
+
+/* bg.c's hooks: the room's data is loaded, unloaded or changed */
+void dc_gfx_room_forget(s32 room) {
+    if (room >= 0 && room < ROOM_KEYS / 2) {
+        sRoomForget[room]++;
+    }
+}
+
+static void room_free(RoomEntry *e) {
+    if (e->bytes != 0) {
+        free(e->chunks);
+        sRoomBytes -= e->bytes;
+    }
+    memset(e, 0, sizeof(*e));
+}
+
+/* The recording's buffers (one room at a time) */
+static struct {
+    const Vtx_t *vsrc[ROOM_MAX_V];
+    u8 vfog[ROOM_MAX_V];
+    s16 vhash[1 << ROOM_VBITS];
+    RoomPv pv[ROOM_MAX_P];
+    s16 phash[1 << ROOM_PBITS];
+    u16 tris[ROOM_MAX_T * 3];
+    RoomMat mats[ROOM_MAX_M];
+    u32 tmemW[16], tlutW[8];
+    int slotVtx[16];             /* the room vertex in each vertex buffer slot (-1: none) */
+    const u32 *slotCmd[16];      /* the VTX command that loaded it */
+    u32 matGen;                  /* sPolyGen of the last material */
+    int nv, np, nt, nm;
+} sRecBuf;
+
+static void rec_fail(int why) {
+    if (!sRecBad) {
+        static int logged;
+
+        sRecBad = why;
+        if (DC_ROOM_LOG && logged++ < 64) {
+            dc_log("room %u: not recorded (%d)\n", (unsigned int) sRec->key, why);
+        }
+    }
+}
+
+static void rec_begin(RoomEntry *e, u32 key, const u32 *dl, int depth) {
+    if (e->state != 0) {
+        room_free(e);
+    }
+    e->key = key, e->dl = dl;
+    e->forgetGen = sRoomForget[key / 2];
+    room_state_get(&e->in);
+    memset(&sRecW, 0, sizeof(sRecW));
+    memset(&sRecR, 0, sizeof(sRecR));
+    sRecSegs = 0;
+    sRec = e;
+    sRecDepth = depth;
+    sRecBad = 0;
+    sRecBuf.nv = sRecBuf.np = sRecBuf.nt = sRecBuf.nm = 0;
+    memset(sRecBuf.vhash, 0xFF, sizeof(sRecBuf.vhash));
+    memset(sRecBuf.phash, 0xFF, sizeof(sRecBuf.phash));
+    memset(sRecBuf.tmemW, 0, sizeof(sRecBuf.tmemW));
+    memset(sRecBuf.tlutW, 0, sizeof(sRecBuf.tlutW));
+    memset(sRecBuf.slotVtx, 0xFF, sizeof(sRecBuf.slotVtx));
+    memset(sRecBuf.slotCmd, 0, sizeof(sRecBuf.slotCmd));
+    sRecBuf.matGen = 0;
+    sRoomStats[1]++;
+}
+
+/* A display list command while recording: those a replay cannot redo stop the recording; the
+   state the others write and read */
+static void rec_cmd(u32 w0, u32 w1) {
+    const u32 op = w0 >> 24;
+
+    switch (op) {
+        case F3D_SETGEOMETRYMODE: case F3D_CLEARGEOMETRYMODE:
+            rec_write(w1, 0, 0, 0);
+            break;
+        case F3D_SETOTHERMODE_L: case F3D_SETOTHERMODE_H: {
+            const u32 shift = (w0 >> 8) & 0xFF, len = w0 & 0xFF;
+            const u32 mask = (len >= 32 ? 0xFFFFFFFF : ((1u << len) - 1)) << shift;
+
+            rec_write(0, op == F3D_SETOTHERMODE_L ? mask : 0, op == F3D_SETOTHERMODE_H ? mask : 0, 0);
+            break;
+        }
+        case F3D_TEXTURE: rec_write(0, 0, 0, RF_TEX); break;
+        case RDP_SETTIMG: rec_write(0, 0, 0, RF_TIMG); break;
+        case RDP_SETTILE: rec_write(0, 0, 0, RF_TILE(w1 >> 24)); break;
+        case RDP_SETTILESIZE: rec_write(0, 0, 0, RF_TSIZE(w1 >> 24)); break;
+        case RDP_LOADBLOCK: case RDP_LOADTILE: rec_read(0, 0, 0, RF_TIMG | RF_TILE(w1 >> 24)); break;
+        case RDP_LOADTLUT:
+            rec_read(0, 0, 0, RF_TIMG | RF_TILE(w1 >> 24));
+            rec_write(0, 0, 0, RF_TLUT);
+            break;
+        case RDP_SETENVCOLOR: rec_write(0, 0, 0, RF_ENV); break;
+        case RDP_SETFOGCOLOR: rec_write(0, 0, 0, RF_FOG); break;
+        case RDP_SETCOMBINE: rec_write(0, 0, 0, RF_COMB); break;
+        case RDP_SETPRIMCOLOR: rec_write(0, 0, 0, RF_PRIM); break;
+        case RDP_SETFILLCOLOR: rec_write(0, 0, 0, RF_FILL); break;
+        case F3D_VTX: rec_read(GEO_LIGHTING | GEO_TEXTURE_GEN | GEO_FOG, 0, 0, RF_TEX); break;
+        default: break;
+    }
+    switch (op) {
+        case F3D_DL: case F3D_ENDDL: case F3D_VTX: case F3D_TRI1: case F3D_TRI4:
+        case F3D_SETGEOMETRYMODE: case F3D_CLEARGEOMETRYMODE: case F3D_TEXTURE:
+        case F3D_SETOTHERMODE_L: case F3D_SETOTHERMODE_H:
+        case RDP_SETTIMG: case RDP_SETTILE: case RDP_SETTILESIZE: case RDP_LOADBLOCK: case RDP_LOADTILE:
+        case RDP_LOADTLUT: case RDP_SETENVCOLOR: case RDP_SETFOGCOLOR: case RDP_SETCOMBINE:
+        case RDP_SETPRIMCOLOR: case RDP_SETFILLCOLOR:
+        case 0x00: case 0xC0: case 0xE6: case 0xE7: case 0xE8: case 0xE9: /* no-ops and syncs */
+            break;
+        default:
+            rec_fail(0x100 | (int) op);
+            break;
+    }
+}
+
+/* A VTX command while recording: the room vertex each slot now holds */
+static void rec_vtx(const u32 *cmd) {
+    const u32 w0 = cmd[0];
+    const int n = ((w0 >> 20) & 0x0F) + 1, v0 = (w0 >> 16) & 0x0F;
+    const Vtx_t *src = resolve(cmd[1]);
+    int i;
+
+    if (sGeoMode & (GEO_LIGHTING | GEO_TEXTURE_GEN)) {
+        rec_fail(1);
+        return;
+    }
+    if (src == NULL) {
+        rec_fail(15);
+        return;
+    }
+    for (i = 0; i < n && v0 + i < 16; i++) {
+        const Vtx_t *v = &src[i];
+        u32 h = ((u32) v >> 4) * 2654435761u >> (32 - ROOM_VBITS);
+        int idx = -1;
+
+        for (; sRecBuf.vhash[h] >= 0; h = (h + 1) & ((1 << ROOM_VBITS) - 1)) {
+            if (sRecBuf.vsrc[sRecBuf.vhash[h]] == v) {
+                idx = sRecBuf.vhash[h];
+                break;
+            }
+        }
+        if (idx < 0) {
+            if (sRecBuf.nv == ROOM_MAX_V) {
+                rec_fail(2);
+                return;
+            }
+            idx = sRecBuf.nv++;
+            sRecBuf.vsrc[idx] = v;
+            sRecBuf.vfog[idx] = (sGeoMode & GEO_FOG) != 0;
+            sRecBuf.vhash[h] = (s16) idx;
+        } else if (sRecBuf.vfog[idx] != ((sGeoMode & GEO_FOG) != 0)) {
+            rec_fail(3);
+        }
+        sRecBuf.slotVtx[v0 + i] = idx;
+        sRecBuf.slotCmd[v0 + i] = cmd;
+    }
+}
+
+/* A TMEM entry (or palette entries) written while recording */
+static void rec_tmem(u32 tmem) {
+    sRecBuf.tmemW[(tmem & 511) >> 5] |= 1u << (tmem & 31);
+}
+
+static void rec_tlut(u32 first, u32 count) {
+    u32 i;
+
+    for (i = first; i < first + count && i < 256; i++) {
+        sRecBuf.tlutW[i >> 5] |= 1u << (i & 31);
+    }
+}
+
+/* tile_key reads tile i, its TMEM entry and palette entry tlut (-1: none): an entry the list
+   did not load itself makes it depend on what came before */
+static void rec_tile_read(u32 i, int tlut) {
+    const u32 tmem = sTiles[i & 7].tmem & 511;
+
+    rec_read(0, 0, 0, RF_TILE(i) | RF_TSIZE(i) | (tlut >= 0 ? RF_TLUT : 0));
+    if (!(sRecBuf.tmemW[(tmem & 511) >> 5] & (1u << (tmem & 31)))) {
+        rec_fail(4);
+    }
+    if (tlut >= 0 && !(sRecBuf.tlutW[(tlut & 255) >> 5] & (1u << (tlut & 31)))) {
+        rec_fail(5);
+    }
+}
+
+/* A triangle of slots a, b, c while recording (before it is tested or drawn) */
+static void rec_triangle(int a, int b, int c) {
+    const int slot[3] = { a & 15, b & 15, c & 15 };
+    int k, m, fogShadeA;
+
+    if (sRecBad) {
+        return;
+    }
+    poly_current();
+    /* what the polygon's state came from: the other mode H's cycle type and palette mode, the
+       constant colours the combiner reads, the fog's colour if fogged */
+    rec_read(0xFFFFFFFF, 0xFFFFFFFF, (3u << 20) | (3u << 14),
+             RF_COMB | RF_TEX | (sCombReadsPrim ? RF_PRIM : 0) | (sCombReadsEnv ? RF_ENV : 0) | (sPoly.fog ? RF_FOG : 0));
+    if (sPoly.texMiss || (sTexOn && sCombUsesTex && sPoly.tile == NULL)) {
+        rec_fail(7);
+        return;
+    }
+    /* Colours that change with the fog factor (in the shade alpha): only where the alpha alone
+       reads it, in the opaque list (where alpha is not used) */
+    fogShadeA = sCombShadeA && (sCombShadeARgb || sPoly.list != L_OP);
+    if (fogShadeA && sPoly.fog) {
+        rec_fail(8);
+        return;
+    }
+    if (sRecBuf.matGen != sPolyGen || sRecBuf.nm == 0) {
+        RoomMat *mt;
+
+        if (sRecBuf.nm == ROOM_MAX_M) {
+            rec_fail(9);
+            return;
+        }
+        mt = &sRecBuf.mats[sRecBuf.nm++];
+        memset(mt, 0, sizeof(*mt));
+        mt->hk = sPoly.hk;
+        mt->hk.spec = 0;
+        mt->textured = sPoly.tile != NULL;
+        if (mt->textured) {
+            mt->key = sPoly.texKey;
+            mt->dynamic = sPoly.texDynamic;
+        }
+        mt->list = (u8) sPoly.list, mt->decal = (u8) sPoly.decal, mt->fog = (u8) sPoly.fog;
+        mt->cull = (u8) ((sGeoMode & (GEO_CULL_FRONT | GEO_CULL_BACK)) >> 12);
+        mt->alphaScale = sPoly.alphaScale;
+        mt->fogColor = sFogColor;
+        sRecBuf.matGen = sPolyGen;
+    }
+    m = sRecBuf.nm - 1;
+    if (sRecBuf.nt == ROOM_MAX_T) {
+        rec_fail(10);
+        return;
+    }
+    for (k = 0; k < 3; k++) {
+        const int vtx = sRecBuf.slotVtx[slot[k]];
+        u32 h;
+        int idx = -1;
+
+        if (vtx < 0) {
+            rec_fail(11);
+            return;
+        }
+        if (fogShadeA && sRecBuf.vfog[vtx]) {
+            rec_fail(16); /* a colour from the fog factor */
+            return;
+        }
+        h = ((u32) vtx * 2654435761u ^ (u32) m * 40503u) >> (32 - ROOM_PBITS);
+        for (; sRecBuf.phash[h] >= 0; h = (h + 1) & ((1 << ROOM_PBITS) - 1)) {
+            const RoomPv *q = &sRecBuf.pv[sRecBuf.phash[h]];
+
+            if (q->vtx == vtx && q->mat == m) {
+                idx = sRecBuf.phash[h];
+                break;
+            }
+        }
+        if (idx < 0) {
+            const Vert *p = &sVerts[slot[k]];
+            RoomPv *q;
+
+            if (sRecBuf.np == ROOM_MAX_P) {
+                rec_fail(12);
+                return;
+            }
+            idx = sRecBuf.np++;
+            sRecBuf.phash[h] = (s16) idx;
+            q = &sRecBuf.pv[idx];
+            q->vtx = (u16) vtx, q->mat = (u16) m;
+            if (sPoly.tile != NULL) {
+                q->u = (p->s * sPoly.fs - sPoly.os) * sPoly.iw2;
+                q->v = (p->t * sPoly.ft - sPoly.ot) * sPoly.ih2;
+            } else {
+                q->u = q->v = 0.0f;
+            }
+            if (sPoly.fog) {
+                /* vertex_colors_fog's colours before the fog (f = 0), mixed in at each replay:
+                   base * (1 - f), offset * (1 - f) + fog colour * f (untextured: into the base) */
+                const u32 one = combine(p->argb & 0x00FFFFFF, 1.0f);
+                const u32 zero = sPoly.tile != NULL ? combine(p->argb & 0x00FFFFFF, 0.0f) : 0;
+                u32 base, offset, a = one >> 24;
+
+                vertex_colors_fog(one, zero, sPoly.tile != NULL, 0.0f, &base, &offset);
+                if (sPoly.list == L_OP) {
+                    a = 0xFF;
+                } else if (sPoly.alphaScale != 1.0f) {
+                    a = (u32) (a * sPoly.alphaScale);
+                }
+                q->c0 = (a << 24) | (base & 0x00FFFFFF), q->c1 = offset & 0x00FFFFFF;
+            } else {
+                u32 base, offset;
+
+                vertex_colors(p->argb, sPoly.tile != NULL, 0, &base, &offset);
+                if (sPoly.list == L_OP) {
+                    base |= 0xFF000000;
+                } else if (sPoly.alphaScale != 1.0f) {
+                    base = (base & 0x00FFFFFF) | ((u32) ((base >> 24) * sPoly.alphaScale) << 24);
+                }
+                q->c0 = base, q->c1 = offset;
+            }
+        }
+        sRecBuf.tris[sRecBuf.nt * 3 + k] = (u16) idx;
+    }
+    sRecBuf.nt++;
+}
+
+static u32 room_sum(const Vtx_t *const *v, int n) {
+    u32 s = 0;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        const u32 *w = (const u32 *) v[i];
+
+        s = (s ^ w[0]) * 16777619u;
+        s = (s ^ w[1]) * 16777619u;
+        s = (s ^ w[2]) * 16777619u;
+        s = (s ^ w[3]) * 16777619u;
+    }
+    return s;
+}
+
+/* Room memory over the budget: the least recently used recordings go */
+static void room_make_room(u32 bytes) {
+    while (sRoomBytes + bytes > ROOM_BUDGET) {
+        RoomEntry *old = NULL;
+        int i;
+
+        for (i = 0; i < ROOM_KEYS; i++) {
+            if (sRooms[i].bytes != 0 && &sRooms[i] != sRec && (old == NULL || sRooms[i].used < old->used)) {
+                old = &sRooms[i];
+            }
+        }
+        if (old == NULL) {
+            return;
+        }
+        room_free(old);
+    }
+}
+
+/* The list's end while recording: what it left, kept with the recording */
+static void rec_end(void) {
+    RoomEntry *e = sRec;
+    const int nv = sRecBuf.nv, np = sRecBuf.np, nt = sRecBuf.nt, nm = sRecBuf.nm;
+    int ntmem = 0, ntlut = 0, nvtx = 0, nc, i, k;
+    const u32 *cmds[16];
+    u32 bytes;
+    u8 *mem;
+
+    sRec = NULL;
+    if (!sRecBad && sRoomForget[e->key / 2] != e->forgetGen) {
+        sRecBad = 13; /* changed while it was drawn */
+    }
+    if (sRecBad || nt == 0) {
+        sRoomWhy[sRecBad > 16 ? 17 : sRecBad]++;
+        e->state = 2;
+        e->retry = sRoomFrame + 300;
+        sRoomStats[2]++;
+        return;
+    }
+    for (i = 0; i < 512; i++) {
+        ntmem += (sRecBuf.tmemW[i >> 5] >> (i & 31)) & 1;
+    }
+    for (i = 0; i < 256; i++) {
+        ntlut += (sRecBuf.tlutW[i >> 5] >> (i & 31)) & 1;
+    }
+    /* the VTX commands that loaded the slots the list left loaded, each once, in order */
+    for (i = 0; i < 16; i++) {
+        const u32 *c = sRecBuf.slotCmd[i];
+
+        if (c == NULL) {
+            continue;
+        }
+        for (k = 0; k < nvtx && cmds[k] != c; k++) {
+        }
+        if (k == nvtx) {
+            cmds[nvtx++] = c;
+        }
+    }
+    for (i = 1; i < nvtx; i++) { /* by address: the order they came in */
+        const u32 *c = cmds[i];
+
+        for (k = i; k > 0 && cmds[k - 1] > c; k--) {
+            cmds[k] = cmds[k - 1];
+        }
+        cmds[k] = c;
+    }
+    nc = (nt + ROOM_CHUNK - 1) / ROOM_CHUNK;
+    bytes = (u32) (nc * sizeof(RoomChunk) + nt * 4 * sizeof(float) + nv * sizeof(Vtx_t *) + nm * sizeof(RoomMat) + np * sizeof(RoomPv) + ntmem * sizeof(RoomTmem) +
+                   ntlut * sizeof(const u16 *) + nvtx * sizeof(u32 *) + nt * 3 * sizeof(u16) + ntlut * sizeof(u16) +
+                   nv + 64);
+    room_make_room(bytes);
+    if ((mem = malloc(bytes)) == NULL) {
+        e->state = 2;
+        e->retry = sRoomFrame + 600;
+        return;
+    }
+    /* the pointer-sized and float arrays first, then the 16- and 8-bit ones */
+    e->chunks = (RoomChunk *) mem, mem += nc * sizeof(RoomChunk);
+    e->planes = (float *) mem, mem += nt * 4 * sizeof(float);
+    e->vsrc = (const Vtx_t **) mem, mem += nv * sizeof(Vtx_t *);
+    e->mats = (RoomMat *) mem, mem += nm * sizeof(RoomMat);
+    e->pv = (RoomPv *) mem, mem += np * sizeof(RoomPv);
+    e->tmem = (RoomTmem *) mem, mem += ntmem * sizeof(RoomTmem);
+    e->tlutSrc = (const u16 **) mem, mem += ntlut * sizeof(const u16 *);
+    e->vtxCmds = (const u32 **) mem, mem += nvtx * sizeof(u32 *);
+    e->tris = (u16 *) mem, mem += nt * 3 * sizeof(u16);
+    e->tlutIdx = (u16 *) mem, mem += ntlut * sizeof(u16);
+    e->vfog = mem;
+    memcpy(e->vsrc, sRecBuf.vsrc, nv * sizeof(Vtx_t *));
+    memcpy(e->vfog, sRecBuf.vfog, nv);
+    memcpy(e->mats, sRecBuf.mats, nm * sizeof(RoomMat));
+    memcpy(e->pv, sRecBuf.pv, np * sizeof(RoomPv));
+    memcpy(e->tris, sRecBuf.tris, nt * 3 * sizeof(u16));
+    memcpy(e->vtxCmds, cmds, nvtx * sizeof(u32 *));
+    for (i = 0, k = 0; i < 512; i++) {
+        if ((sRecBuf.tmemW[i >> 5] >> (i & 31)) & 1) {
+            e->tmem[k].tmem = (u16) i, e->tmem[k].src = sTmemSrc[i];
+            e->tmem[k].stride = sTmemStride[i], e->tmem[k].dxt = sTmemDxt[i];
+            k++;
+        }
+    }
+    for (i = 0, k = 0; i < 256; i++) {
+        if ((sRecBuf.tlutW[i >> 5] >> (i & 31)) & 1) {
+            e->tlutIdx[k] = (u16) i, e->tlutSrc[k] = sTlutSrc[i];
+            k++;
+        }
+    }
+    e->anyFog = 0;
+    for (i = 0; i < nm; i++) {
+        e->mats[i].id = 0x80000000u | (++sMatSerial << 1);
+        e->anyFog |= e->mats[i].fog;
+    }
+    e->nv = nv, e->np = np, e->nt = nt, e->nm = nm, e->ntmem = ntmem, e->ntlut = ntlut, e->nvtx = nvtx, e->nc = nc;
+    for (i = 0; i < nt; i++) {
+        const Vtx_t *v0 = e->vsrc[e->pv[e->tris[i * 3]].vtx];
+        const Vtx_t *v1 = e->vsrc[e->pv[e->tris[i * 3 + 1]].vtx];
+        const Vtx_t *v2 = e->vsrc[e->pv[e->tris[i * 3 + 2]].vtx];
+        const float ax = v1->ob[0] - v0->ob[0], ay = v1->ob[1] - v0->ob[1], az = v1->ob[2] - v0->ob[2];
+        const float bx = v2->ob[0] - v0->ob[0], by = v2->ob[1] - v0->ob[1], bz = v2->ob[2] - v0->ob[2];
+        float *pl = &e->planes[i * 4];
+
+        pl[0] = ay * bz - az * by, pl[1] = az * bx - ax * bz, pl[2] = ax * by - ay * bx;
+        pl[3] = -(pl[0] * v0->ob[0] + pl[1] * v0->ob[1] + pl[2] * v0->ob[2]);
+    }
+    for (i = 0; i < nc; i++) {
+        RoomChunk *c = &e->chunks[i];
+        int t;
+
+        c->first = (u16) (i * ROOM_CHUNK);
+        c->count = (u16) (nt - c->first < ROOM_CHUNK ? nt - c->first : ROOM_CHUNK);
+        c->lo[0] = c->lo[1] = c->lo[2] = 1e30f;
+        c->hi[0] = c->hi[1] = c->hi[2] = -1e30f;
+        for (t = c->first * 3; t < (c->first + c->count) * 3; t++) {
+            const Vtx_t *v = e->vsrc[e->pv[e->tris[t]].vtx];
+
+            for (k = 0; k < 3; k++) {
+                c->lo[k] = v->ob[k] < c->lo[k] ? v->ob[k] : c->lo[k];
+                c->hi[k] = v->ob[k] > c->hi[k] ? v->ob[k] : c->hi[k];
+            }
+        }
+    }
+    room_state_get(&e->out);
+    e->dep = sRecR, e->wr = sRecW;
+    e->dep.seg = sRecSegs;
+    e->epoch = dc_tex_epoch;
+    e->sum = room_sum(e->vsrc, nv);
+    e->bytes = bytes;
+    sRoomBytes += bytes;
+    e->used = sRoomFrame;
+    e->state = 1;
+}
+
+/* The materials' textures again, after the texture cache may have moved them: FALSE if one
+   cannot be had */
+static int room_textures(RoomEntry *e, int all) {
+    int i;
+
+    for (i = 0; i < e->nm; i++) {
+        RoomMat *m = &e->mats[i];
+        DcTex tex;
+
+        if (!m->textured || (!all && !m->dynamic)) {
+            continue;
+        }
+        if (!dc_tex_get(&m->key, &tex)) {
+            return 0;
+        }
+        if (m->hk.w != tex.w || m->hk.h != tex.h) {
+            return 0; /* its coordinates' factors were the other size's */
+        }
+        if (m->hk.vram != tex.vram || m->hk.fmt != tex.fmt) {
+            m->hk.vram = tex.vram, m->hk.fmt = tex.fmt;
+            m->id = 0x80000000u | (++sMatSerial << 1); /* another header */
+        }
+        m->dynamic = tex.dynamic;
+    }
+    return 1;
+}
+
+/* The replay's per-frame data: each room vertex transformed (clip space, outcode, fog factor;
+   projected when a drawn triangle needs it), each corner's PowerVR vertex when first drawn */
+typedef struct {
+    float x, y, z, w;
+    u32 gen;   /* transformed for this replay (sReplayGen) */
+    u32 cgen;  /* its outcode (clip) worked out */
+    u32 pgen;  /* projected (iw, sx, sy) */
+    u32 clip;
+    float iw, sx, sy;
+    u32 fa;    /* the shade alpha: the fog factor (0-255) */
+} RoomV;
+static RoomV sRV[ROOM_MAX_V] __attribute__((aligned(32)));
+static pvr_vertex_t sRP[ROOM_MAX_P] __attribute__((aligned(32)));
+static u32 sRPGen[ROOM_MAX_P], sReplayGen;
+
+static void room_project(RoomV *r) {
+    r->iw = 1.0f / r->w;
+    r->sx = (r->x * r->iw * sVpScale[0] + sVpTrans[0]) * SCALE;
+    r->sy = (-r->y * r->iw * sVpScale[1] + sVpTrans[1]) * SCALE;
+    r->pgen = sReplayGen;
+}
+
+/* A point's outcode (see outcode) */
+static inline u32 outcode4(float x, float y, float z, float w) {
+    const float sx = x * sVpScale[0], sy = y * sVpScale[1];
+
+    return (u32) (z + w < 0.0f) | (u32) (sx + (sVpTrans[0] - sScX0) * w < 0.0f) << 1 |
+           (u32) ((sScX1 - sVpTrans[0]) * w - sx < 0.0f) << 2 | (u32) ((sVpTrans[1] - sScY0) * w - sy < 0.0f) << 3 |
+           (u32) (sy + (sScY1 - sVpTrans[1]) * w < 0.0f) << 4 | (u32) (sx + (sVpTrans[0] - sGbX0) * w < 0.0f) << 5 |
+           (u32) ((sGbX1 - sVpTrans[0]) * w - sx < 0.0f) << 6 | (u32) ((sVpTrans[1] - sGbY0) * w - sy < 0.0f) << 7 |
+           (u32) (sy + (sGbY1 - sVpTrans[1]) * w < 0.0f) << 8;
+}
+
+/* Room vertex i in clip space (the matrix unit holding sMvp), its fog factor */
+static inline __attribute__((always_inline)) RoomV *room_vertex(const RoomEntry *e, int i) {
+    RoomV *r = &sRV[i];
+
+    if (r->gen != sReplayGen) {
+        const Vtx_t *v = e->vsrc[i];
+        float x = v->ob[0], y = v->ob[1], z = v->ob[2], w = 1.0f;
+
+        mat_trans_nodiv(x, y, z, w);
+        r->x = x, r->y = y, r->z = z, r->w = w;
+        r->gen = sReplayGen;
+        if (e->anyFog) {
+            if (e->vfog[i]) {
+                float a = w > 0.0f ? z / w * sFogMul + sFogOff : 0.0f;
+
+                a = a < 0.0f ? 0.0f : a > 255.0f ? 255.0f : a;
+                r->fa = (u32) a;
+            } else {
+                r->fa = v->cn[3];
+            }
+        }
+    }
+    return r;
+}
+
+static inline __attribute__((always_inline)) u32 room_clipcode(RoomV *r) {
+    if (r->cgen != sReplayGen) {
+        r->clip = outcode4(r->x, r->y, r->z, r->w);
+        r->cgen = sReplayGen;
+    }
+    return r->clip;
+}
+
+/* A corner's final colours: the fog mixed in, the list's alpha */
+/* The RGB channels of c times k / 256 (k 0-256) */
+static inline u32 rgb_scale(u32 c, u32 k) {
+    return ((((c & 0x00FF00FF) * k) >> 8) & 0x00FF00FF) | ((((c >> 8) & 0x000000FF) * k) & 0x0000FF00);
+}
+
+static inline __attribute__((always_inline)) void room_colors(const RoomMat *m, const RoomPv *q, u32 *base,
+                                                             u32 *offset) {
+    if (m->fog) {
+        const u32 fa = sRV[q->vtx].fa, f = fa + (fa >> 7), g = 256 - f; /* f: 0-256 */
+        const u32 fog = rgb_scale(m->fogColor >> 8, f);
+
+        if (m->textured) {
+            *base = (q->c0 & 0xFF000000) | rgb_scale(q->c0, g);
+            *offset = rgb_scale(q->c1, g) + fog;
+        } else {
+            *base = (q->c0 & 0xFF000000) | (rgb_scale(q->c0, g) + fog);
+            *offset = 0;
+        }
+    } else {
+        *base = q->c0, *offset = q->c1;
+    }
+}
+
+static inline __attribute__((always_inline)) pvr_vertex_t *room_corner(const RoomEntry *e, int p) {
+    pvr_vertex_t *pv = &sRP[p];
+
+    if (sRPGen[p] != sReplayGen) {
+        const RoomPv *q = &e->pv[p];
+        const RoomMat *m = &e->mats[q->mat];
+        RoomV *r = &sRV[q->vtx];
+
+        if (r->pgen != sReplayGen) {
+            room_project(r);
+        }
+        pv->x = r->sx, pv->y = r->sy;
+        pv->z = m->decal ? r->iw * DECAL_BIAS : r->iw;
+        pv->u = q->u, pv->v = q->v;
+        {
+            u32 base, offset;
+
+            room_colors(m, q, &base, &offset);
+            pv->argb = base, pv->oargb = offset;
+        }
+        sRPGen[p] = sReplayGen;
+    }
+    return pv;
+}
+
+/* A replayed triangle crossing the planes in `any`: clipped with its final attributes (the
+   colours interpolated after the combiner, not before as for others: the same for its usual
+   modulations), then drawn as one strip */
+typedef struct {
+    float x, y, z, w, u, v;
+    u32 base, offset;
+} RoomCV;
+
+static void room_cv_lerp(RoomCV *o, const RoomCV *a, const RoomCV *b, float f) {
+    int sh;
+
+    o->x = a->x + (b->x - a->x) * f, o->y = a->y + (b->y - a->y) * f;
+    o->z = a->z + (b->z - a->z) * f, o->w = a->w + (b->w - a->w) * f;
+    o->u = a->u + (b->u - a->u) * f, o->v = a->v + (b->v - a->v) * f;
+    o->base = o->offset = 0;
+    for (sh = 0; sh < 32; sh += 8) {
+        const float ba = (float) ((a->base >> sh) & 0xFF), bb = (float) ((b->base >> sh) & 0xFF);
+        const float oa = (float) ((a->offset >> sh) & 0xFF), ob = (float) ((b->offset >> sh) & 0xFF);
+        const int cb = (int) (ba + (bb - ba) * f + 0.5f), co = (int) (oa + (ob - oa) * f + 0.5f);
+
+        o->base |= (u32) (cb < 0 ? 0 : cb > 255 ? 255 : cb) << sh;
+        o->offset |= (u32) (co < 0 ? 0 : co > 255 ? 255 : co) << sh;
+    }
+}
+
+/* A polygon of n corners (in strip order) out as draw_poly sends it: not depth-tested after
+   depth-tested ones, held back (see sPend) */
+static void room_poly_out(const RoomMat *m, pvr_vertex_t *const *pvs, int n) {
+    const int list = m->list, pend = m->hk.depthcmp == PVR_DEPTHCMP_ALWAYS && sDepthSeen;
+    HdrKey hk = m->hk;
+    int k;
+
+    for (k = 0; k < n; k++) {
+        hk.spec |= pvs[k]->oargb != 0;
+        pvs[k]->flags = k == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+    }
+    if (pend) {
+        if (sPendN == PEND_POLYS || sPendVN + n > PEND_VERTS) {
+            overlay_flush(1);
+        }
+        sPend[sPendN].hk = hk;
+        sPend[sPendN].list = (u8) list;
+        sPend[sPendN].n = (u8) n;
+        sPend[sPendN].first = (u16) sPendVN;
+        sPendN++;
+        for (k = 0; k < n; k++) {
+            sPendV[sPendVN++] = *pvs[k];
+        }
+        return;
+    }
+    emit_header(list, &hk);
+    sLastHdrId[list] = 0;
+    for (k = 0; k < n; k++) {
+        emit(list, pvs[k]);
+    }
+}
+
+static void room_clip(const RoomEntry *e, const RoomMat *m, const u16 *t, u32 any) {
+    RoomCV store[2][CLIP_MAX], tri[3];
+    const RoomCV *in[CLIP_MAX], *out[CLIP_MAX];
+    float d[CLIP_MAX];
+    int k, n = 3, plane, buf = 0;
+
+    for (k = 0; k < 3; k++) {
+        const RoomPv *q = &e->pv[t[k]];
+        const RoomV *r = &sRV[q->vtx];
+
+        tri[k].x = r->x, tri[k].y = r->y, tri[k].z = r->z, tri[k].w = r->w;
+        tri[k].u = q->u, tri[k].v = q->v;
+        room_colors(m, q, &tri[k].base, &tri[k].offset);
+        in[k] = &tri[k];
+    }
+    for (plane = 0; plane < CLIP_PLANES; plane++) {
+        RoomCV *dst = store[buf];
+        int outside = 0, mm = 0;
+
+        if (!(any & (1u << plane))) {
+            continue;
+        }
+        for (k = 0; k < n; k++) {
+            d[k] = plane_dist4(in[k]->x, in[k]->y, in[k]->z, in[k]->w, plane);
+            outside += d[k] < 0.0f;
+        }
+        if (outside == 0) {
+            continue;
+        }
+        if (outside == n) {
+            sTrisDropped++;
+            return;
+        }
+        for (k = 0; k < n; k++) {
+            const int nk = (k + 1) % n;
+            const int cin = d[k] >= 0.0f, nin = d[nk] >= 0.0f;
+
+            if (cin) {
+                dst[mm] = *in[k];
+                out[mm] = &dst[mm];
+                mm++;
+            }
+            if (cin != nin) {
+                room_cv_lerp(&dst[mm], in[k], in[nk], d[k] / (d[k] - d[nk]));
+                out[mm] = &dst[mm];
+                mm++;
+            }
+        }
+        for (k = 0; k < mm; k++) {
+            in[k] = out[k];
+        }
+        n = mm;
+        buf ^= 1;
+    }
+    sTrisClipped++;
+    sTris++;
+    {
+        pvr_vertex_t pv[CLIP_MAX];
+        pvr_vertex_t *pvs[CLIP_MAX];
+
+        for (k = 0; k < n; k++) {
+            const RoomCV *p = in[(k & 1) ? (k + 1) / 2 : (k == 0 ? 0 : n - k / 2)];
+            const float iw = 1.0f / p->w;
+
+            pv[k].x = (p->x * iw * sVpScale[0] + sVpTrans[0]) * SCALE;
+            pv[k].y = (-p->y * iw * sVpScale[1] + sVpTrans[1]) * SCALE;
+            pv[k].z = m->decal ? iw * DECAL_BIAS : iw;
+            pv[k].u = p->u, pv[k].v = p->v;
+            pv[k].argb = p->base, pv[k].oargb = p->offset;
+            pvs[k] = &pv[k];
+        }
+        room_poly_out(m, pvs, n);
+    }
+}
+
+/* The list drawn from its recording, and the state it leaves set */
+static void room_replay(RoomEntry *e) {
+    u32 guard;
+    int i, c;
+    float G[4], frontSign;
+
+    sRoomStats[0]++;
+    e->used = sRoomFrame;
+    if (++sReplayGen == 0) {
+        memset(sRPGen, 0, sizeof(sRPGen));
+        sReplayGen = 1;
+    }
+    if (sMvpDirty) {
+        mtx_mul(sMvp, sModel[sModelTop], sProj);
+        sMvpDirty = 0;
+    }
+    if (sGbGen != sClipGen) {
+        clip_state();
+    }
+    guard = sClipMask == CLIP_GUARD ? CLIP_GUARD : CLIP_SCREEN;
+    strip_flush();
+    {
+        /* culled()'s determinant of a triangle's clip x, y, w is its plane (object space)
+           dotted with G: the eye as the 3x3 minors of sMvp's x, y, w columns (Cauchy-Binet) */
+        const float (*M)[4] = (const float (*)[4]) sMvp;
+        int k;
+
+        for (k = 0; k < 4; k++) {
+            const int a = k == 0 ? 1 : 0, b = k <= 1 ? 2 : 1, d = k <= 2 ? 3 : 2;
+            const float m = M[a][0] * (M[b][1] * M[d][3] - M[d][1] * M[b][3]) -
+                            M[b][0] * (M[a][1] * M[d][3] - M[d][1] * M[a][3]) +
+                            M[d][0] * (M[a][1] * M[b][3] - M[b][1] * M[a][3]);
+
+            G[k] = (k & 1) ? -m : m;
+        }
+        frontSign = -(float) DC_CULL_SIGN * sVpScale[0] * sVpScale[1];
+    }
+    mat_load((const matrix_t *) sMvp);
+    for (c = 0; c < e->nc; c++) {
+        const RoomChunk *ch = &e->chunks[c];
+        u32 cand = 0xFFFFFFFF, cor = 0;
+        int k, need;
+
+        for (k = 0; k < 8; k++) {
+            float x = (k & 1) ? ch->hi[0] : ch->lo[0], y = (k & 2) ? ch->hi[1] : ch->lo[1];
+            float z = (k & 4) ? ch->hi[2] : ch->lo[2], w = 1.0f;
+            u32 code;
+
+            mat_trans_nodiv(x, y, z, w);
+            code = outcode4(x, y, z, w);
+            cand &= code, cor |= code;
+        }
+        if (cand & CLIP_SCREEN) {
+            sTrisDropped += ch->count; /* the box wholly outside one of the scissor's planes */
+            continue;
+        }
+        need = (cor & (CLIP_SCREEN | guard)) != 0; /* else every triangle wholly inside */
+    for (i = ch->first; i < ch->first + ch->count; i++) {
+        const u16 *t = &e->tris[i * 3];
+        const RoomPv *q0 = &e->pv[t[0]];
+        const RoomMat *m = &e->mats[q0->mat];
+        RoomV *p0, *p1, *p2;
+        u32 any = 0;
+
+        if (m->cull) {
+            /* The winding on screen: the determinant's sign. As draw_poly culls after clipping
+               (every corner then in front of the eye), without culled()'s w0 w1 w2, whose
+               sign flips for a triangle crossing the near plane */
+            const float *pl = &e->planes[i * 4];
+            const float det = G[0] * pl[0] + G[1] * pl[1] + G[2] * pl[2] + G[3] * pl[3];
+
+            if ((frontSign * det > 0.0f ? (m->cull & (GEO_CULL_FRONT >> 12)) : (m->cull & (GEO_CULL_BACK >> 12))) != 0) {
+                sTrisCulled++;
+                continue;
+            }
+        }
+        const int tested = m->hk.depthcmp != PVR_DEPTHCMP_ALWAYS;
+        pvr_vertex_t *v0, *v1, *v2;
+        int list;
+        u32 id;
+
+        p0 = room_vertex(e, q0->vtx), p1 = room_vertex(e, e->pv[t[1]].vtx), p2 = room_vertex(e, e->pv[t[2]].vtx);
+        if (need) {
+            const u32 c0 = room_clipcode(p0), c1 = room_clipcode(p1), c2 = room_clipcode(p2);
+
+            if (c0 & c1 & c2 & CLIP_SCREEN) {
+                sTrisDropped++;
+                continue;
+            }
+            any = (c0 | c1 | c2) & (tested ? guard : CLIP_SCREEN);
+        }
+        /* as triangle() */
+        if (tested) {
+            track_scissor();
+            sGuardUsed |= guard == CLIP_GUARD;
+        } else if (!sDepthSeen) {
+            track_scissor();
+        }
+        if (tested) {
+            if (sPendN != 0) {
+                overlay_flush(0); /* the untested triangles before were the scene's */
+            }
+            sDepthSeen = 1;
+        }
+        if (any != 0) {
+            room_clip(e, m, t, any);
+            continue;
+        }
+        sTris++;
+        v0 = room_corner(e, t[0]), v1 = room_corner(e, t[1]), v2 = room_corner(e, t[2]);
+        if (!tested) {
+            pvr_vertex_t *const pvs[3] = { v0, v1, v2 };
+
+            room_poly_out(m, pvs, 3);
+            continue;
+        }
+        list = m->list;
+        id = m->id + ((v0->oargb | v1->oargb | v2->oargb) != 0);
+        if (sLastHdrId[list] != id) {
+            HdrKey hk = m->hk;
+
+            hk.spec = (u8) (id & 1);
+            emit_header(list, &hk);
+            sLastHdrId[list] = id;
+        }
+        if (sBlockCount[list] + 3 <= sListCaps[list]) {
+            typedef u32 __attribute__((may_alias)) Word;
+            Word *d = (Word *) &sBlocks[list][sBlockCount[list]];
+            int k;
+
+            v0->flags = v1->flags = PVR_CMD_VERTEX;
+            v2->flags = PVR_CMD_VERTEX_EOL;
+            for (k = 0; k < 3; k++, d += 8) {
+                const Word *s = (const Word *) (k == 0 ? v0 : k == 1 ? v1 : v2);
+
+                d[0] = s[0], d[1] = s[1], d[2] = s[2], d[3] = s[3];
+                d[4] = s[4], d[5] = s[5], d[6] = s[6], d[7] = s[7];
+            }
+            sBlockCount[list] += 3;
+        }
+    }
+    }
+    /* the state the list leaves */
+    room_state_apply(&e->out, &e->wr);
+    for (i = 0; i < e->ntmem; i++) {
+        const RoomTmem *t = &e->tmem[i];
+
+        sTmemSrc[t->tmem] = t->src, sTmemStride[t->tmem] = t->stride, sTmemDxt[t->tmem] = t->dxt;
+    }
+    for (i = 0; i < e->ntlut; i++) {
+        sTlutSrc[e->tlutIdx[i]] = e->tlutSrc[i];
+    }
+    for (i = 0; i < e->nvtx; i++) {
+        load_vertices(e->vtxCmds[i]);
+    }
+    sPoly.stateGen = 0;
+}
+
+
+#ifdef DC_ROOM_VERIFY
+/* Debug (DC_CFLAGS=-DDC_ROOM_VERIFY): each replay checked against the list walked from the same
+   state; the walk's output is kept, differences logged */
+static void walk(const u32 *dl);
+static void room_verify(RoomEntry *e, const u32 *sub) {
+    static Blk *rb[L_COUNT];
+    static int logged;
+    static const void *tmemSrc[512], *tlutSrc[256];
+    static u16 tmemStride[512], tmemDxt[512];
+    RoomState st, outR, outW;
+    Vert verts[16];
+    HdrKey lastKey[L_COUNT];
+    int lastValid[L_COUNT], c0[L_COUNT], nr[L_COUNT], l, pendN = sPendN, pendVN = sPendVN, depthSeen = sDepthSeen;
+    u32 lastId[L_COUNT];
+
+    for (l = 0; l < L_COUNT; l++) {
+        if (rb[l] == NULL) {
+            rb[l] = memalign(32, 8192 * sizeof(Blk));
+        }
+        c0[l] = sBlockCount[l], lastKey[l] = sLastKey[l], lastValid[l] = sLastKeyValid[l], lastId[l] = sLastHdrId[l];
+    }
+    room_state_get(&st);
+    memcpy(tmemSrc, sTmemSrc, sizeof(tmemSrc)), memcpy(tmemStride, sTmemStride, sizeof(tmemStride));
+    memcpy(tmemDxt, sTmemDxt, sizeof(tmemDxt)), memcpy(tlutSrc, sTlutSrc, sizeof(tlutSrc));
+    memcpy(verts, sVerts, sizeof(verts));
+    room_replay(e);
+    room_state_get(&outR);
+    for (l = 0; l < L_COUNT; l++) {
+        nr[l] = sBlockCount[l] - c0[l];
+        if (nr[l] > 8192) nr[l] = 8192;
+        memcpy(rb[l], &sBlocks[l][c0[l]], nr[l] * sizeof(Blk));
+        sBlockCount[l] = c0[l], sLastKey[l] = lastKey[l], sLastKeyValid[l] = lastValid[l], sLastHdrId[l] = lastId[l];
+    }
+    sPendN = pendN, sPendVN = pendVN, sDepthSeen = depthSeen;
+    {
+        RoomMask all;
+
+        memset(&all, 0xFF, sizeof(all));
+        room_state_apply(&st, &all);
+    }
+    memcpy(sTmemSrc, tmemSrc, sizeof(tmemSrc)), memcpy(sTmemStride, tmemStride, sizeof(tmemStride));
+    memcpy(sTmemDxt, tmemDxt, sizeof(tmemDxt)), memcpy(sTlutSrc, tlutSrc, sizeof(tlutSrc));
+    memcpy(sVerts, verts, sizeof(verts));
+    for (l = 0; l < 16; l++) {
+        sVertPvGen[l] = 0;
+        sVerts[l].clip_gen = 0;
+    }
+    sPoly.stateGen = 0;
+    sRoomOff = 1;
+    walk(sub);
+    sRoomOff = 0;
+    room_state_get(&outW);
+    for (l = 0; l < L_COUNT; l++) {
+        const Blk *wb = &sBlocks[l][c0[l]];
+        const int nw = sBlockCount[l] - c0[l];
+        int a = 0, b = 0, nv = 0, bad = 0;
+
+        while (a < nw && b < nr[l]) {
+            const pvr_vertex_t *va = (const pvr_vertex_t *) &wb[a], *vb = (const pvr_vertex_t *) &rb[l][b];
+            float dx, dy;
+
+            if ((va->flags >> 29) != 7) { a++; continue; }
+            if ((vb->flags >> 29) != 7) { b++; continue; }
+            nv++;
+            dx = va->x - vb->x, dy = va->y - vb->y;
+            if (dx > 0.01f || dx < -0.01f || dy > 0.01f || dy < -0.01f || va->flags != vb->flags) {
+                if (bad++ == 0 && logged < 200) {
+                    logged++;
+                    dc_log("verify: room %u list %d vertex %d: walked %08x %.2f %.2f %f, replayed %08x %.2f %.2f %f\n",
+                           (unsigned int) e->key, l, nv, (unsigned int) va->flags, va->x, va->y, va->z,
+                           (unsigned int) vb->flags, vb->x, vb->y, vb->z);
+                }
+            }
+            a++, b++;
+        }
+        {
+            int ra = 0, rbv = 0;
+
+            for (; a < nw; a++) ra += (((const pvr_vertex_t *) &wb[a])->flags >> 29) == 7;
+            for (; b < nr[l]; b++) rbv += (((const pvr_vertex_t *) &rb[l][b])->flags >> 29) == 7;
+            if ((bad || ra || rbv) && logged < 200) {
+                logged++;
+                dc_log("verify: room %u list %d: %d vertices compared, %d differ; left walked %d, replayed %d "
+                       "(frame %u, scissor %.0f %.0f %.0f %.0f, guard %d)\n",
+                       (unsigned int) e->key, l, nv, bad, ra, rbv, (unsigned int) sRoomFrame, sScX0, sScY0, sScX1,
+                       sScY1, sClipMask == CLIP_GUARD);
+            }
+        }
+    }
+    if (memcmp(&outR, &outW, sizeof(outR)) != 0 && logged < 200) {
+        logged++;
+        dc_log("verify: room %u: the state left differs\n", (unsigned int) e->key);
+    }
+}
+#endif
+
+/* A tagged G_DL: TRUE if replayed (the list is not to be walked); else perhaps recorded from
+   now until it returns to `depth` */
+static int room_call(u32 tag, const u32 *sub, int depth) {
+    const u32 key = tag & (ROOM_KEYS - 1);
+    RoomEntry *e = &sRooms[key];
+
+    sRoomCalls++;
+    if (sRec != NULL || tag >= ROOM_KEYS || sRoomOff) {
+        return 0;
+    }
+    if (e->state == 1) {
+        const int differs = room_state_differs(&e->in, &e->dep);
+
+        if (DC_ROOM_LOG && differs && sRoomStats[3] < 4) {
+            dc_log("room %u: state %d differs\n", (unsigned int) key, differs);
+        }
+        if (e->dl == sub && e->forgetGen == sRoomForget[key / 2] && !differs &&
+            room_textures(e, e->epoch != dc_tex_epoch)) {
+            e->epoch = dc_tex_epoch;
+#ifdef DC_ROOM_VERIFY
+            room_verify(e, sub);
+#else
+            room_replay(e);
+#endif
+            return 1;
+        }
+        if (e->forgetGen != sRoomForget[key / 2]) {
+            sRoomStats[4]++;
+        } else {
+            sRoomStats[3]++;
+        }
+    } else if (e->state == 2 && sRoomFrame < e->retry) {
+        return 0;
+    }
+    {
+        /* recorded again and again within a few seconds: its state keeps changing */
+        const u32 records = sRoomFrame - e->recordFrame < 240 ? e->records + 1 : 0;
+
+        if (records >= 4) {
+            room_free(e);
+            e->state = 2;
+            e->retry = sRoomFrame + 600;
+            sRoomStats[2]++;
+            return 0;
+        }
+        rec_begin(e, key, sub, depth);
+        e->records = records;
+        e->recordFrame = sRoomFrame;
+    }
+    return 0;
+}
+
+/* Once a frame: one recording's vertices checked against their contents when recorded */
+static void room_frame(void) {
+    int i;
+
+    sRoomFrame++;
+    if (sRec != NULL) {
+        sRoomUnfinished++;
+    }
+    sRec = NULL; /* if the frame ended inside a list: not a whole recording */
+    for (i = 0; i < ROOM_KEYS; i++) {
+        RoomEntry *e = &sRooms[(sRoomCheck + i) & (ROOM_KEYS - 1)];
+
+        if (e->state == 1) {
+            if (e->forgetGen == sRoomForget[e->key / 2] && room_sum(e->vsrc, e->nv) != e->sum) {
+                static int logged;
+
+                if (logged++ < 8) {
+                    dc_log("room %u: its vertices changed\n", (unsigned int) e->key);
+                }
+                sRoomStats[5]++;
+                room_free(e);
+            }
+            sRoomCheck = (sRoomCheck + i + 1) & (ROOM_KEYS - 1);
+            break;
+        }
+    }
+    if (sRoomFrame % 120 == 0) {
+        dc_log("rooms: %u replays, %u records, %u failed, %u state changes, %u forgotten, %u changed; %u KB\n",
+               (unsigned int) sRoomStats[0], (unsigned int) sRoomStats[1], (unsigned int) sRoomStats[2],
+               (unsigned int) sRoomStats[3], (unsigned int) sRoomStats[4], (unsigned int) sRoomStats[5],
+               (unsigned int) (sRoomBytes / 1024));
+        memset(sRoomStats, 0, sizeof(sRoomStats));
+        if (DC_ROOM_LOG) {
+            dc_log("rooms: failed by reason: %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u; unfinished %u\n",
+                   sRoomWhy[0], sRoomWhy[1], sRoomWhy[2], sRoomWhy[3], sRoomWhy[4], sRoomWhy[5], sRoomWhy[6],
+                   sRoomWhy[7], sRoomWhy[8], sRoomWhy[9], sRoomWhy[10], sRoomWhy[11], sRoomWhy[12], sRoomWhy[13],
+                   sRoomWhy[14], sRoomWhy[15], sRoomWhy[16], sRoomWhy[17], sRoomUnfinished);
+        }
+    }
+}
+
 static void walk(const u32 *dl) {
     const u32 *stack[DL_DEPTH];
     int depth = 0, cmds = 0;
+    u32 roomTag = 0; /* ROOM_TAG's w1 + 1, for the next command */
 
     while (dl != NULL && cmds++ < MAX_CMDS) {
         const u32 w0 = dl[0], w1 = dl[1];
         const u32 *cur = dl;
+        const u32 tag = roomTag;
 
         dl += 2;
+        roomTag = 0;
+        if (sRec != NULL) {
+            rec_cmd(w0, w1);
+        }
         switch (w0 >> 24) {
             case F3D_VTX: case F3D_TRI1: case F3D_TRI4: case F3D_MTX: case F3D_POPMTX:
             case F3D_SETGEOMETRYMODE: case F3D_CLEARGEOMETRYMODE: case RDP_SETPRIMCOLOR:
@@ -1637,13 +3253,43 @@ static void walk(const u32 *dl) {
                     if (depth == DL_DEPTH) {
                         return;
                     }
+#ifdef DC_BENCH
+                    if (tag != 0 && sRoomTimedDepth == 0) {
+                        sRoomT0 = timer_ns_gettime64();
+                        sRoomTimedDepth = depth + 1;
+                    }
+#endif
+                    if (tag != 0 && depth < DL_DEPTH - 1 && room_call(tag - 1, sub, depth + 1)) {
+#ifdef DC_BENCH
+                        sRoomNs += timer_ns_gettime64() - sRoomT0;
+                        sRoomTimedDepth = 0;
+#endif
+                        break; /* replayed */
+                    }
                     stack[depth++] = dl;
                 }
                 dl = sub;
                 break;
             }
             case F3D_ENDDL:
+                if (sRec != NULL && depth == sRecDepth) {
+                    rec_end();
+                }
+#ifdef DC_BENCH
+                if (depth == sRoomTimedDepth) {
+                    sRoomNs += timer_ns_gettime64() - sRoomT0;
+                    sRoomTimedDepth = 0;
+                }
+#endif
                 dl = depth > 0 ? stack[--depth] : NULL;
+                break;
+            case 0xC0: /* G_NOOP; bg.c's tag before a room's list */
+                if (w0 == ROOM_TAG) {
+                    if (sRec != NULL) {
+                        rec_fail(14);
+                    }
+                    roomTag = w1 + 1;
+                }
                 break;
             case F3D_MOVEWORD:
                 if ((w0 & 0xFF) == MW_SEGMENT) {
@@ -1740,6 +3386,9 @@ static void walk(const u32 *dl) {
                 break;
             }
             case F3D_VTX:
+                if (sRec != NULL) {
+                    rec_vtx(cur);
+                }
                 load_vertices(cur);
                 break;
             case F3D_TRI1:
@@ -1808,6 +3457,9 @@ static void walk(const u32 *dl) {
             case RDP_LOADBLOCK: {
                 const u32 tmem = sTiles[(w1 >> 24) & 7].tmem & 511;
 
+                if (sRec != NULL) {
+                    rec_tmem(tmem);
+                }
                 sTmemSrc[tmem] = sTimg;
                 sTmemStride[tmem] = 0;
                 sTmemDxt[tmem] = 0x8000 | (w1 & 0xFFF);
@@ -1818,6 +3470,10 @@ static void walk(const u32 *dl) {
                 const u32 tmem = sTiles[(w1 >> 24) & 7].tmem & 511;
                 const u32 uls = ((w0 >> 12) & 0xFFF) >> 2, ult = (w0 & 0xFFF) >> 2;
                 const u32 bits = sTimgSiz == 3 ? 32 : (4u << sTimgSiz);
+
+                if (sRec != NULL) {
+                    rec_tmem(tmem);
+                }
 
                 sTmemSrc[tmem] = sTimg != NULL ? (const u8 *) sTimg + (ult * sTimgWidth + uls) * bits / 8 : NULL;
                 sTmemStride[tmem] = sTimgWidth;
@@ -1838,6 +3494,9 @@ static void walk(const u32 *dl) {
                     u32 i;
 
                     sTlut = src - (tmem - 256);
+                    if (sRec != NULL) {
+                        rec_tlut(tmem - 256, count);
+                    }
                     for (i = 0; i < count && tmem - 256 + i < 256; i++) {
                         sTlutSrc[tmem - 256 + i] = src + i;
                     }
@@ -1969,12 +3628,24 @@ static void walk(const u32 *dl) {
                 }
                 strip_flush();
                 if (fill && x1 - x0 >= 300.0f && y1 - y0 >= 200.0f) {
+                    sBgArgb = fill_argb(sFillColor);
                     pvr_set_bg_color(((fill_argb(sFillColor) >> 16) & 0xFF) / 255.0f,
                                      ((fill_argb(sFillColor) >> 8) & 0xFF) / 255.0f,
                                      (fill_argb(sFillColor) & 0xFF) / 255.0f);
                 } else {
+                    if (fill && !sDepthSeen && sClearN < MAX_CLEARS) {
+                        /* a clear: not something drawn past the main view (guard_frame_end) */
+                        const ScRect r = { x0 > sScX0 ? x0 : sScX0, y0 > sScY0 ? y0 : sScY0,
+                                           x1 + 1.0f < sScX1 ? x1 + 1.0f : sScX1, y1 + 1.0f < sScY1 ? y1 + 1.0f : sScY1 };
+
+                        sClears[sClearN].r = r;
+                        sClears[sClearN].argb = fill_argb(sFillColor);
+                        sClearN++;
+                        sNoTrack = 1;
+                    }
                     quad(x0, y0, x1 + (fill ? 1.0f : 0.0f), y1 + (fill ? 1.0f : 0.0f), NULL, 0, 0, 0, 0,
                          fill ? fill_argb(sFillColor) : source_argb(0xFFFFFFFF));
+                    sNoTrack = 0;
                 }
                 break;
             }
@@ -1985,6 +3656,42 @@ static void walk(const u32 *dl) {
 }
 
 /* A graphics task (osSpTaskStartGo): its list is task->t.data_ptr, drawn as one frame */
+/* The state a frame's display list starts in */
+static void frame_begin(void) {
+    int l;
+
+    memset(sSegments, 0, sizeof(sSegments));
+    mtx_ident(sProj);
+    mtx_ident(sModel[0]);
+    sModelTop = 0;
+    sMvpDirty = 1;
+    sGeoMode = 0;
+    sStateGen++;
+    sVpScale[0] = 160.0f, sVpScale[1] = 120.0f, sVpScale[2] = 511.0f;
+    sVpTrans[0] = 160.0f, sVpTrans[1] = 120.0f, sVpTrans[2] = 511.0f;
+    sTris = sTrisDropped = sTrisCulled = sTrisClipped = 0;
+    sDepthSeen = 0;
+    sPoly.stateGen = 0;
+    sOverlayZ = OVERLAY_Z;
+    sTexOn = 0;
+    sTexMisses = 0;
+    memset(sTlutSrc, 0, sizeof(sTlutSrc));
+    sCombKeyTwo = 0xFFFFFFFF;
+    for (l = 0; l < L_COUNT; l++) {
+        sBlockCount[l] = 0;
+        sLastKeyValid[l] = 0;
+        sLastHdrId[l] = 0;
+    }
+    dc_tex_new_frame();
+    room_frame();
+
+    sStrip.rows = 0;
+    sRdpCount = sRdpNeed = 0;
+    sScX0 = sScY0 = 0.0f;
+    sScX1 = 640.0f / sScale, sScY1 = 480.0f / sScale;
+    sClipGen++;
+}
+
 void dc_gfx_run_task(OSTask *task) {
     static u32 frame;
     /* Timing (microseconds, summed over the frames between two reports): the time from one
@@ -2021,37 +3728,140 @@ void dc_gfx_run_task(OSTask *task) {
         }
         sInited = 1;
     }
-    memset(sSegments, 0, sizeof(sSegments));
-    mtx_ident(sProj);
-    mtx_ident(sModel[0]);
-    sModelTop = 0;
-    sMvpDirty = 1;
-    sGeoMode = 0;
-    sStateGen++;
-    sVpScale[0] = 160.0f, sVpScale[1] = 120.0f, sVpScale[2] = 511.0f;
-    sVpTrans[0] = 160.0f, sVpTrans[1] = 120.0f, sVpTrans[2] = 511.0f;
-    sTris = sTrisDropped = sTrisCulled = sTrisClipped = 0;
-    sDepthSeen = 0;
-    sPoly.stateGen = 0;
-    sOverlayZ = OVERLAY_Z;
-    sTexOn = 0;
-    sTexMisses = 0;
-    memset(sTlutSrc, 0, sizeof(sTlutSrc));
-    sCombKeyTwo = 0xFFFFFFFF;
-    for (l = 0; l < L_COUNT; l++) {
-        sBlockCount[l] = 0;
-        sLastKeyValid[l] = 0;
-    }
-    dc_tex_new_frame();
+    frame_begin();
+#ifdef DC_BENCH
+    /* benchmark: the walk without interrupts, its time without other threads'. On the 300th
+       frame of the mission (DC_AUTOPAD=11), the same list walked 30 times over: its average */
+    {
+        const irq_mask_t irqs = irq_disable();
+        uint64_t tb;
+        extern s32 current_menu;
+        static uint64_t missionStart;
+        static int benched;
 
-    sStrip.rows = 0;
-    sRdpCount = sRdpNeed = 0;
-    sScX0 = sScY0 = 0.0f;
-    sScX1 = 640.0f / sScale, sScY1 = 480.0f / sScale;
-    sClipGen++;
+        if (current_menu == 11 && missionStart == 0) {
+            missionStart = timer_ms_gettime64();
+        }
+        if (missionStart != 0 && !benched && timer_ms_gettime64() - missionStart > 45000) {
+            int pass;
+
+            benched = 1;
+            for (pass = 0; pass < 2; pass++) {
+            uint64_t sum = 0, mn = ~0ull;
+            int r;
+            u32 tris = 0, clipped = 0, dropped = 0, culled = 0, blocks[L_COUNT] = { 0, 0, 0 };
+
+            sRoomOff = pass == 0; /* the rooms walked, then replayed */
+            sRoomNs = 0;
+            memset(sRoomStats, 0, sizeof(sRoomStats));
+            sRoomCalls = 0;
+            for (r = 0; r < 30; r++) {
+                uint64_t ta, d;
+
+                irq_restore(irqs); /* a moment for the timer's interrupt: its count wraps */
+                irq_disable();
+                ta = timer_us_gettime64();
+
+                walk(dl);
+                strip_flush();
+                overlay_flush(1);
+                guard_frame_end();
+                d = timer_us_gettime64() - ta;
+                sum += d;
+                mn = d < mn ? d : mn;
+                tris = sTris, clipped = sTrisClipped, dropped = sTrisDropped, culled = sTrisCulled;
+                blocks[0] = sBlockCount[0], blocks[1] = sBlockCount[1], blocks[2] = sBlockCount[2];
+                if (r == 29) {
+                    /* the lists walked against the lists replayed: their vertices in order */
+                    static Blk *saved[L_COUNT];
+                    static int savedN[L_COUNT];
+                    int l;
+
+                    for (l = 0; l < L_COUNT; l++) {
+                        if (pass == 0) {
+                            saved[l] = malloc(sBlockCount[l] * sizeof(Blk) + 32);
+                            if (saved[l] != NULL) {
+                                memcpy(saved[l], sBlocks[l], sBlockCount[l] * sizeof(Blk));
+                            }
+                            savedN[l] = sBlockCount[l];
+                        } else if (saved[l] != NULL) {
+                            int a = 0, b = 0, nv = 0, same = 0, pos = 0, col = 0, ha = 0, hb = 0;
+
+                            while (a < savedN[l] && b < sBlockCount[l]) {
+                                const pvr_vertex_t *va = (const pvr_vertex_t *) &saved[l][a];
+                                const pvr_vertex_t *vb = (const pvr_vertex_t *) &sBlocks[l][b];
+
+                                if ((va->flags >> 29) != 7) { a++, ha++; continue; } /* headers: skipped */
+                                if ((vb->flags >> 29) != 7) { b++, hb++; continue; }
+                                nv++;
+                                if (memcmp(va, vb, 32) == 0) {
+                                    same++;
+                                } else if (va->x != vb->x || va->y != vb->y || va->z != vb->z || va->u != vb->u ||
+                                           va->v != vb->v || va->flags != vb->flags) {
+                                    if (pos++ < 4) {
+                                        dc_log("bench: list %d vertex %d: %08x %f %f %f %f %f | %08x %f %f %f %f %f\n", l, nv,
+                                               (unsigned int) va->flags, va->x, va->y, va->z, va->u, va->v,
+                                               (unsigned int) vb->flags, vb->x, vb->y, vb->z, vb->u, vb->v);
+                                    }
+                                } else {
+                                    int sh, big = 0;
+
+                                    for (sh = 0; sh < 32; sh += 8) {
+                                        const int d1 = (int) ((va->argb >> sh) & 255) - (int) ((vb->argb >> sh) & 255);
+                                        const int d2 = (int) ((va->oargb >> sh) & 255) - (int) ((vb->oargb >> sh) & 255);
+
+                                        big |= d1 > 2 || d1 < -2 || d2 > 2 || d2 < -2;
+                                    }
+                                    col += big;
+                                    if (big && col <= 4) {
+                                        dc_log("bench: list %d vertex %d colours %08x %08x | %08x %08x\n", l, nv,
+                                               (unsigned int) va->argb, (unsigned int) va->oargb,
+                                               (unsigned int) vb->argb, (unsigned int) vb->oargb);
+                                    }
+                                }
+                                a++, b++;
+                            }
+                            dc_log("bench: list %d: %d vertices, %d identical, %d moved, %d colours off by > 2; "
+                                   "headers %d / %d; left %d / %d\n",
+                                   l, nv, same, pos, col, ha, hb, savedN[l] - a, sBlockCount[l] - b);
+                        }
+                    }
+                }
+                frame_begin();
+            }
+            dc_log("bench: rooms %u us a frame; %u lists, %u replays, %u records, %u failed, %u state changes\n",
+                   (unsigned int) (sRoomNs / 30000), (unsigned int) sRoomCalls / 30, (unsigned int) sRoomStats[0] / 30,
+                   (unsigned int) sRoomStats[1], (unsigned int) sRoomStats[2], (unsigned int) sRoomStats[3]);
+            dc_log("bench: frozen frame%s %u us avg, %u min (%u triangles, %u clipped, %u dropped, %u culled; "
+                   "blocks %u %u %u)\n",
+                   pass == 0 ? " (rooms walked)" : "", (unsigned int) (sum / 30), (unsigned int) mn,
+                   (unsigned int) tris, (unsigned int) clipped, (unsigned int) dropped, (unsigned int) culled,
+                   (unsigned int) blocks[0], (unsigned int) blocks[1], (unsigned int) blocks[2]);
+            }
+#ifndef DC_ROOMS_OFF
+            sRoomOff = 0;
+#endif
+        }
+        tb = timer_us_gettime64();
+#endif
     walk(dl);
     strip_flush();
     overlay_flush(1);
+    guard_frame_end();
+#ifdef DC_BENCH
+        {
+            static uint64_t sum;
+            static u32 nb;
+
+            sum += timer_us_gettime64() - tb;
+            irq_restore(irqs);
+            if (++nb == 240) {
+                dc_log("bench: walk %u us\n", (unsigned int) (sum / nb));
+                sum = 0, nb = 0;
+            }
+        }
+    }
+#endif
     t1 = timer_us_gettime64();
 
     pvr_wait_ready();
@@ -2097,12 +3907,10 @@ void dc_gfx_run_task(OSTask *task) {
                    (unsigned int) (dc_tex_calls / nTimed), (unsigned int) (dc_tex_us / nTimed),
                    (unsigned int) dc_tex_convs, (unsigned int) (dc_tex_conv_us / nTimed),
                    (unsigned int) dc_tex_sums, (unsigned int) (dc_tex_sum_us / nTimed), (unsigned int) dc_tex_flushes, dc_tex_count());
-            if (DC_PERF_DETAIL) dc_log("dl parts: %u tris/frame, triangle() %u us (texture %u, colours %u, emission %u of which headers %u), vertices %u us\n",
-                   (unsigned int) (pfTriN / nTimed), (unsigned int) (pfTri / nTimed / 1000), (unsigned int) (pfTex / nTimed / 1000),
-                   (unsigned int) (pfCol / nTimed / 1000), (unsigned int) (pfEmit / nTimed / 1000), (unsigned int) (pfHdr / nTimed / 1000), (unsigned int) (pfVtx / nTimed / 1000));
+            if (DC_PERF_DETAIL) dc_log("dl parts: vertices %u us\n", (unsigned int) (pfVtx / nTimed / 1000));
             if (DC_PERF_DETAIL) dc_log("dl parts: %u raw RDP triangles %u us, %u rectangles %u us\n", (unsigned int) (pfRdpN / nTimed),
                    (unsigned int) (pfRdp / nTimed / 1000), (unsigned int) (pfRectN / nTimed), (unsigned int) (pfRect / nTimed / 1000));
-            pfTri = pfTriN = pfTex = pfCol = pfEmit = pfVtx = pfHdr = pfRdp = pfRdpN = pfRect = pfRectN = 0;
+            pfVtx = pfRdp = pfRdpN = pfRect = pfRectN = 0;
             dc_tex_calls = dc_tex_convs = dc_tex_sums = dc_tex_flushes = 0;
             dc_tex_us = dc_tex_conv_us = dc_tex_sum_us = 0;
         }

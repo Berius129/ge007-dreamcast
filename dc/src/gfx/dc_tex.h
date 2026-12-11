@@ -33,8 +33,10 @@ typedef struct {
 
 typedef struct {
     pvr_ptr_t vram;
-    u16 w, h; /* power-of-two size in VRAM */
-    u32 fmt;  /* PVR_TXRFMT_* */
+    u16 w, h;   /* power-of-two size in VRAM */
+    u32 fmt;    /* PVR_TXRFMT_* */
+    u8 dynamic; /* its texels may change in place: checked (and converted again) once a frame
+                   when asked for */
 } DcTex;
 
 void dc_tex_new_frame(void);
@@ -43,6 +45,12 @@ void dc_tex_note_be(const void *p, u32 bytes);
 void dc_tex_forget(const void *p, u32 bytes);
 int dc_tex_get(const DcTexKey *key, DcTex *out);
 int dc_tex_count(void);
-u32 dc_tex_generation(void); /* changes when dc_tex_get's answers can */
+extern u32 dc_tex_gen;
+/* changes when a VRAM address dc_tex_get gave may stop being that texture's */
+extern u32 dc_tex_epoch;
+/* changes when dc_tex_get's answers can */
+static inline u32 dc_tex_generation(void) {
+    return dc_tex_gen;
+}
 
 #endif

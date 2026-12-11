@@ -716,6 +716,41 @@ What it found, and what was done:
 - **Result** (demo 0): gameplay and menus ~17 ms a frame (58-60 fps; 20-24 ms before), the
   opening flyover 25-50 ms (45-63 ms before), its display list 28-32 ms at the heaviest.
 
+**Rooms recorded and replayed** (`room_call` in `dc_gfx.c`). A room's two display lists
+(opaque, translucent) are the same every frame while it stays loaded. `bg.c` tags each one
+(a `G_NOOP` with `0xC0DC0000` in its first word, the room and which list in its second:
+`fixups.py`, `bg_room_replay`). The first time, the list is walked while its triangles are
+recorded. Each corner is kept as a room vertex plus what poly_setup made for it (header,
+texture key, coordinates, colours; under fog, the colours before the fog). After that the
+list is not walked: its vertices are transformed and its triangles tested and sent from the
+recording, and the state it leaves (modes, tiles, TMEM, the vertex buffer) is set as it left
+it.
+- **Chunks:** the triangles go in runs of 32, each with a box around its vertices. A box
+  wholly outside the scissor drops the run unseen, and one wholly inside spares its
+  triangles' clip tests.
+- **Culling** uses each triangle's plane against the eye (det(x y w) = plane · minors of the
+  matrix), before its vertices are touched. Its sign alone, as draw_poly culls after
+  clipping: multiplied by the corners' w it flipped for triangles crossing the near plane,
+  and floors under the camera vanished.
+- **Dependencies:** only the state a list reads before writing it (mode bits, the constant
+  colours its combiner reads, the tiles and TMEM entries it uses without loading them, the
+  segments it resolves) is compared before a replay. A difference records the list again.
+- **What makes a list unrecordable:** a matrix, light, scissor, rectangle or raw RDP
+  triangle inside it, or lighting.
+- **Forgetting:** a recording is dropped when its room is loaded or unloaded, or a vertex of
+  it darkened (a light shot: `dc_gfx_room_forget`).
+- **Checks:** one recording's vertices are checksummed each frame. `DC_ROOM_LOG` (in
+  `dc_gfx.c`) logs why lists are not recorded or replayed. `-DDC_ROOM_VERIFY` walks each
+  replayed list too, from the same state, and logs any vertex that differs.
+- **Result** (Dam, Flycast): the frozen benchmark frame 19.4 → 15.4 ms, gameplay 21-23 →
+  28 fps.
+
+**Benchmark.** `DC_CFLAGS="-DDC_AUTOPAD=11 -DDC_BENCH"` freezes Dam's frame 45 s into the
+mission and walks its display list 30 times with interrupts off: first with the rooms
+walked, then replayed. It logs each pass's time (`bench: frozen frame`), the time inside
+room lists, and a comparison of the two passes' PowerVR vertices (same count, identical,
+moved, colours off by more than 2). `-DDC_ROOMS_OFF` turns the replay off.
+
 ## Sound
 
 - **The library:** the decomp's audio library (`src/libultra/audio`, all but `bnkf.c`) and

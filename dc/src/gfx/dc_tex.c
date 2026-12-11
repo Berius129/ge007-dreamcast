@@ -46,7 +46,8 @@ static int sFlush;
 static u32 sFrame;
 /* Bumped whenever what dc_tex_get answers could change (a new frame, regions noted or
    forgotten, entries removed): its memo of the last answer is good while this stays */
-static u32 sGen = 1;
+u32 dc_tex_gen = 1; /* dc_tex_generation */
+u32 dc_tex_epoch = 1;
 /* The entries by their key's hash (open addressing, -1 empty), rebuilt when entries move */
 #define HASH_SIZE 1024
 static s16 sHash[HASH_SIZE];
@@ -73,7 +74,7 @@ static struct {
 static int sSwappedNext, sSwappedCount;
 
 void dc_tex_note_swapped(const void *p, u32 bytes) {
-    sGen++;
+    dc_tex_gen++;
     sSwapped[sSwappedNext].start = p;
     sSwapped[sSwappedNext].end = (const u8 *) p + bytes;
     sSwappedNext = (sSwappedNext + 1) % SWAPPED_MAX;
@@ -103,7 +104,7 @@ void dc_tex_note_be(const void *p, u32 bytes) {
         }
     }
     last = p;
-    sGen++;
+    dc_tex_gen++;
     sBe[sBeNext].start = p;
     sBe[sBeNext].end = (const u8 *) p + bytes;
     sBeNext = (sBeNext + 1) % BE_MAX;
@@ -138,7 +139,8 @@ void dc_tex_forget(const void *p, u32 bytes) {
     if (DC_TEX_FORGET_OFF) {
         return;
     }
-    sGen++;
+    dc_tex_gen++;
+    dc_tex_epoch++;
     for (i = 0; i < sSwappedCount; i++) {
         if (sSwapped[i].start >= lo && sSwapped[i].start < hi) {
             sSwapped[i].start = sSwapped[i].end = NULL;
@@ -319,10 +321,11 @@ void dc_tex_new_frame(void) {
     int j;
 
     sFrame++;
-    sGen++;
+    dc_tex_gen++;
     /* stale entries: freed, the last ones moved into their places */
     for (j = 0; j < sCount && !sFlush;) {
         if (sStale[j]) {
+            dc_tex_epoch++;
             pvr_mem_free(sCache[j].vram);
             sCount--;
             sCache[j] = sCache[sCount];
@@ -336,6 +339,7 @@ void dc_tex_new_frame(void) {
     if (sFlush) {
         int i;
 
+        dc_tex_epoch++;
         for (i = 0; i < sCount; i++) {
             pvr_mem_free(sCache[i].vram);
         }
@@ -528,7 +532,7 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
     int r;
 
     dc_tex_calls++;
-    if (memo[h].gen == sGen && memcmp(&memo[h].key, k, sizeof(*k)) == 0) {
+    if (memo[h].gen == dc_tex_gen && memcmp(&memo[h].key, k, sizeof(*k)) == 0) {
         *out = memo[h].out;
         dc_tex_us += DC_TEX_T() - t;
         return 1;
@@ -537,7 +541,7 @@ int dc_tex_get(const DcTexKey *k, DcTex *out) {
     if (r) {
         memo[h].key = *k;
         memo[h].out = *out;
-        memo[h].gen = sGen;
+        memo[h].gen = dc_tex_gen;
     }
     dc_tex_us += DC_TEX_T() - t;
     return r;
@@ -622,11 +626,8 @@ static int dc_tex_get2(const DcTexKey *k, DcTex *out) {
     out->w = e->w;
     out->h = e->h;
     out->fmt = e->fmt | PVR_TXRFMT_NONTWIDDLED;
+    out->dynamic = e->dynamic;
     return 1;
-}
-
-u32 dc_tex_generation(void) {
-    return sGen;
 }
 
 int dc_tex_count(void) {

@@ -1042,6 +1042,38 @@ def cseq_header(text, path):
     return mark + "\n" + text
 
 
+@fix("src/game/bg.c")
+def bg_room_replay(text, path):
+    # dc_gfx.c records a room's display lists once and replays them (room_call): a tag (a
+    # G_NOOP of its own) before each says which room's list follows, and the room's loading,
+    # unloading and darkened vertices (lightfixture.c) drop its recordings
+    for which, field in ((0, "ptr_expanded_mapping_info"), (1, "ptr_secondary_expanded_mapping_info")):
+        call = f"            gSPDisplayList(gdl++, OS_K0_TO_PHYSICAL(g_BgRoomInfo[room_index].{field}));\n"
+        tag = (f"            gdl->words.w0 = 0xC0DC0000; gdl->words.w1 = (u32) room_index * 2 + {which}; gdl++; "
+               "/* dc: the room's tag (dc_gfx.c) */\n")
+        text = sub_once(text, call, tag + call, path)
+    for fn, var in (("void bgLoadRoomModelData(s32 roomID)\n{\n", "roomID"),
+                    ("void delete_room_data(s32 roomID)\n{\n", "roomID")):
+        i = text.find(fn)
+        if i < 0:
+            raise SystemExit(f"fixups: {path}: {fn.splitlines()[0]} not found")
+        # after the declarations: the first blank line of the body
+        j = text.find("\n\n", i + len(fn)) + 1
+        hook = f"    {{ extern void dc_gfx_room_forget(s32); dc_gfx_room_forget({var}); }} /* dc */\n"
+        if hook not in text[i:j + len(hook) + 1]:
+            text = text[:j] + hook + text[j:]
+    return text
+
+
+@fix("src/game/lightfixture.c")
+def lightfixture_room_replay(text, path):
+    # A darkened vertex: the room's recordings (dc_gfx.c) are dropped
+    line = "    vertex->v.cn[0] >>= 2;\n"
+    return sub_once(text, line,
+                    "    { extern void dc_gfx_room_forget(s32); dc_gfx_room_forget(room_index); } /* dc */\n" + line,
+                    path)
+
+
 def main():
     root = sys.argv[1]
     for path, fn in FIXES:
