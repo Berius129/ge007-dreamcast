@@ -10,4 +10,4 @@ set -u
 kos-cc ${DC_CFLAGS:-} -std=gnu11 -O2 -Wall -Wno-unused-function -funsigned-char -D_LANGUAGE_C -DTARGET_DC \
     -DVERSION_US -DLANG_US -DREFRESH_NTSC -D_MIPS_SZLONG=32 -D_MIPS_SZINT=32 \
     -idirafter "$ROOT/dc/include" -idirafter "$ROOT/ge007/include" \
-    -idirafter "$ROOT/ge007/include/PR" -idirafter "$ROOT/ge007/src" -c "$1" -o "$2"
+    -idirafter "$ROOT/ge007/include/PR" -idirafter "$ROOT/ge007/src" -idirafter "$ROOT/ge007" -c "$1" -o "$2"

@@ -125,6 +125,13 @@ def audi(text, path):
                     "osSendMesg((OSMesgQueue *) info->task.msgQ, info->task.msg, OS_MESG_BLOCK); }", path)
 
 
+@fix("src/libultra/audio/synthesizer.c")
+def synthesizer(text, path):
+    # dc/src/ultra/aica.c's alAudioFrame makes commands for the AICA's channels instead of a
+    # command list for the RSP; this one is kept for a build with DC_AUDIO_RSP
+    return sub_once(text, "Acmd *alAudioFrame(Acmd *cmdList,", "Acmd *alAudioFrameRsp(Acmd *cmdList,", path)
+
+
 @fix("src/crash.c")
 def crash(text, path):
     return array_copy_init(text, path, ["g_StackPtrs1", "g_StackPtrs2", "g_StackPtrs3"])

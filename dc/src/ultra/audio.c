@@ -6,7 +6,9 @@
  *  - the AI: the output buffers to the AICA.
  */
 #include "dc_ultra.h"
+#ifdef DC_AUDIO_RSP
 #include <dc/sound/stream.h>
+#endif
 
 /* ---- Sound banks (.ctl): libultra's alBnkfNew turns the file's offsets into pointers; here
    it also makes the big-endian data native. Envelopes, key maps and the like can be shared
@@ -156,6 +158,7 @@ void alBnkfNew(ALBankFile *f, u8 *table) {
 }
 
 
+#ifdef DC_AUDIO_RSP /* otherwise the AICA plays the voices: dc/src/ultra/aica.c */
 /* ---- The AI. The game sends a buffer of stereo s16 each audio frame (two fields: about 735
    samples at 22050 Hz) and sizes the next one by osAiGetLength, what is left to play before
    it (the N64's AI holds two buffers: the one playing and the next; audi.c keeps the one
@@ -301,3 +304,4 @@ u32 osAiGetLength(void) {
 
     return q > TARGET_FRAMES + sLastFrames ? (q - TARGET_FRAMES - sLastFrames) * 4 : 0;
 }
+#endif /* DC_AUDIO_RSP */

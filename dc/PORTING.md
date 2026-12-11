@@ -756,6 +756,10 @@ moved, colours off by more than 2). `-DDC_ROOMS_OFF` turns the replay off.
 - **The library:** the decomp's audio library (`src/libultra/audio`, all but `bnkf.c`) and
   Rare's parts (`src/libultrare/audio`: the envelope mixer, the reverb, the effects setup)
   compiled as they are: the synthesizer, the compact sequence player, the event queue.
+- **Two ways to play it.** By default the AICA's own channels play the voices and its DSP the
+  reverb ("The voices on the AICA" and "The reverb on the AICA's DSP" below): the SH-4 mixes
+  nothing. Built with `DC_CFLAGS=-DDC_AUDIO_RSP`, the SH-4 mixes them as the RSP did, with the
+  reverb: the microcode, the AI and the cost below.
 - **The microcode** (`dc/src/ultra/aspmain.c`): the audio task's Acmd list (ABI 1) run in C
   over a DMEM of its own: ADPCM, resampling, the envelope mixer, mixing, the pole filter,
   interleaving, loads and saves. DRAM addresses are the pointers themselves or `K0_TO_PHYS`'s
@@ -798,6 +802,92 @@ moved, colours off by more than 2). `-DDC_ROOMS_OFF` turns the replay off.
 - `DC_CFLAGS=-DDC_AUDIO_LOG=1`: every 30 buffers, the output's peak, the clipped samples and
   what is queued (`ai:`); every 30 tasks, the microseconds a task by command type, and how
   many (`asp:`; the clock's own reads add about 0.4 us a command).
+
+### The voices on the AICA
+
+`dc/src/ultra/aica.c` and the ARM7's program `dc/aica/arm.c` (sound RAM's layout and the
+commands: `dc/aica/aica_iface.h`).
+- **The synthesizer runs as before:** the players' callbacks, the updates each voice's envelope
+  mixer gets, the voices' allocation. `alAudioFrame` (synthesizer.c's is renamed
+  `alAudioFrameRsp`: `fixups.py`, `synthesizer`) walks each voice's updates as env.c's
+  `alEnvmixerPull` does, in the same 160-sample chunks and with the same volume arithmetic, and
+  makes timed commands instead of a command list: start a sample (with its pitch), pitch,
+  volumes, stop. The audio task the game still sends is empty.
+- **The ARM** runs each command when its tick comes. Its clock is timer A's interrupt every 16
+  samples at 44100 Hz, 8 at the synthesizer's 22050: one step of the RSP's envelope mixer, so
+  the volumes ramp as there (the 16.16 rate a step, clamped at the target). A voice is two
+  channels panned hard left and right, each with its own level (TL, 1/16 octave): the
+  equal-power pan and the separate left and right ramps are kept. The pitch is
+  OCT/FNS (22050 x the resampler's ratio, clipped and quantized as `alResamplePull` does).
+- **The samples:** each wave is decoded (aspmain.c's ADPCM decoder, `dc_adpcm_decode`) to
+  16-bit PCM the first time it plays and kept in sound RAM from 128 KB to the end, allocated
+  round the area as a ring; the waves in the way are dropped unless a voice still uses them or
+  stopped less than a second ago. A loop's end is exclusive and the sample after it is the
+  loop's start (the AICA interpolates with it); a sound played once ends in 32 samples of
+  silence looped, so the channel stays keyed on until the synthesizer stops it (KYONEX keys on
+  again every channel in release whose KYONB is set). The banks hold no wave over 65535
+  samples (the AICA's loop registers are 16 bits) and loop only for ever; decoded they are
+  4.2 MB, so the cache matters: a new wave costs about 2 ms of the audio thread (Dam: 8 at
+  the start, 180 KB).
+- **The time:** a frame's commands wait until the game gives its buffer to the AI
+  (`osAiSetNextBuffer`, a frame later). The buffer is then queued after the last one in the
+  AICA's time, and each command is due at its sample's tick. `osAiGetLength` reports what is
+  queued beyond 1024 samples and the buffer just given, so the game sizes its frames to keep
+  that much ahead: about 90 ms from the synthesizer to the speaker.
+- **What differs:** the AICA interpolates linearly: against the mix without reverb (measured
+  before the DSP played it), recorded from Flycast over the menus
+  and Dam, the same within 0.5 dB up to 2 kHz, 2 dB more at 2-4 kHz, 2-5 dB less at 6-10 kHz,
+  far less of the images above 11 kHz; the pitches the same (the spectrum's peaks within 1 Hz)
+  and the loudness over time as close as two runs of the mix are to each other.
+- **Result** (Dam, Flycast): the audio's 8-20% of the CPU gone; gameplay 29.6 fps (the game's
+  30 cap) where the mix gave 25-29.
+- **The ARM's program** is kept built in `dc/src/ultra/aica_arm.h`: `dc/aica/build.sh` makes it
+  again (clang for the ARM7TDMI, Apple's has the target; `armlink.py` lays the object out at 0,
+  as Apple's clang has no ARM linker).
+- `DC_CFLAGS=-DDC_AUDIO_LOG=1`: every 60 buffers, the commands, the cache's misses (their KB
+  and time), commands dropped, underruns, commands the ARM ran late, and what is queued
+  (`ai:`); at the start, the DSP's program (`dsp`, `madrs`).
+
+### The reverb on the AICA's DSP
+
+The effects bus of the N64 mix (each voice's wet amount, `env.c`) went through Rare's reverb
+(`reverb.c`'s `alFxPull`, GE's own parameters: six sections over a delay line of 6400 samples).
+`dsp_build` (`aica.c`) writes the same reverb as a program for the AICA's DSP, set up once,
+when the synthesizer's first frame finds the effect.
+- **The sends:** a voice's volumes are scaled by the larger of its dry and wet amounts (the
+  ARM's TL); the dry path's level is DISDL and the DSP's IMXL, both in steps of 3 dB, so the
+  wet amount is also given by the input bus (ISEL 0-3), which the program scales by 0, 0.75,
+  1.5 or 2.25 dB less: the wet level to 0.75 dB.
+- **The program** (63 of the 128 steps, 10 of the 64 ring addresses): the four buses into
+  the delay line (x 0.707, as `alFxPull`'s L + R mix), then each section as `alFxPull` does
+  it, a sample at a time: `y = z + ff x`, `x + fb y` stored back at the section's input,
+  `y` through the low-pass and stored at its output, `gain y` to the output, EFREG 0 (both
+  sides, 0 dB). The DSP runs at 44100 Hz: the delays are doubled and each low-pass's pole is
+  the square root of the N64's (the same time constant). The chorus of the last section
+  (+-0.3 samples) is left out: its output is not used and the modulation is not heard. The
+  ring (16384 words, 32 KB) is at the end of sound RAM (`AI_RING`); the samples' cache stops
+  before it.
+- **What the builder minds:** an MRD's value reaches MEMS two steps on (IWT) and can be read
+  a step after that, so the taps a sample needs are all read first; memory is touched only on
+  odd steps; a value is stored (TEMP, the ring, EFREG) by the step after the one that makes it
+  (SHIFTED is the last step's ACC), and a TEMP index moves a sample on each sample (what is
+  written at k is read at k + 1 a sample later: each low-pass's state is written at one index
+  and read at the next); a step of four zero words is not a no-op (it changes ACC).
+- **RBP and RBL first:** the DSP runs whatever program it holds as it is written, and until
+  RBP/RBL are set its ring is sound RAM's start, the ARM's program: the first stores of a half
+  written program overwrote the ARM's code there (the FIQ handler among it) and the sound
+  stopped. `dsp_setup` sets the ring, clears it (`0x6000`: the float format's zero), then the
+  addresses, the coefficients, the program, and the output's level last.
+- **Checked:** the program run through a Python copy of Flycast's DSP interpreter (the
+  logged program) against `alFxPull`'s sections a sample at a time: the same to -39 dB at
+  44100 (the coefficients' 13 bits, the ring's float format); against the N64's rate, the
+  tail's level within 0.2 dB over its first second. Recorded from Flycast (Dam), what the
+  reverb adds to each band is what it adds to the SH-4's mix, within 0.3 dB (+1.2 dB at
+  250 Hz up to +2.6 at 2 kHz, +0.5 at 6 kHz).
+- **Cost:** none on the SH-4 (Dam 29.6-29.7 fps, as without the reverb).
+- **Flycast runs the DSP only with `aica.DSPEnabled = yes`** (Settings, Audio, "Enable DSP";
+  off by default): without it there is no reverb, the rest plays the same. The Dreamcast always
+  runs it. `run_and_shoot.sh` turns it on.
 
 ### Screenshots
 

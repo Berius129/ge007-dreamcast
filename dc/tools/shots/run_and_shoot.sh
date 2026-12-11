@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the disc in Flycast and takes screenshots of Flycast's window only (screencapture -l)
+# Runs the disc in Flycast (its DSP on: the reverb runs there) and takes screenshots of Flycast's window only (screencapture -l)
 # at the given seconds. Usage: run_and_shoot.sh <total seconds> <out dir> <second>...
 set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -18,7 +18,7 @@ for TRY in 1 2 3 4; do
     # nothing is lost in its buffer when the emulated machine stops
     python3 "$ROOT/dc/tools/shots/pty_log.py" "$OUT/flycast.log" \
         "$FLYCAST" \
-        -config config:Debug.SerialConsoleEnabled=yes "$ROOT/build/dc/disc/disc.gdi" < /dev/null > /dev/null 2>&1 &
+        -config config:Debug.SerialConsoleEnabled=yes -config config:aica.DSPEnabled=yes "$ROOT/build/dc/disc/disc.gdi" < /dev/null > /dev/null 2>&1 &
     PID=$!
     WAITED=0
     while [ $WAITED -lt 16 ] && ! grep -q "REIOS: Booting" "$OUT/flycast.log" 2>/dev/null \

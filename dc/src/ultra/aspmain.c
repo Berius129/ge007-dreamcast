@@ -141,20 +141,8 @@ static void adpcm_rows(int p) {
    predicted from the two before it with the codebook's order-2 coefficients. The 16 samples
    before the first frame (the state: zero, the loop's or the last call's) come out first:
    load.c skips them (ADPCMFSIZE << 1) */
-static __attribute__((noinline)) void adpcm(u32 flags, u32 state_addr) {
-    s16 *st = dram(state_addr);
-    s16 *out = d16(A.out);
-    const u8 *in = d8(A.in);
-    s32 count = A.count;
-    s16 p1, p2;
-
-    if (flags & F_INIT) {
-        memset(out, 0, 32);
-    } else {
-        memcpy(out, (flags & F_LOOP) ? dram(A.loop) : st, 32);
-    }
-    p2 = out[14], p1 = out[15];
-    out += 16;
+/* The frames: count bytes of samples out (32 a frame), after p2 and p1. Returns the end */
+static inline s16 *adpcm_frames(const u8 *in, s16 *out, s32 count, s16 p2, s16 p1) {
     while (count > 0) {
         const u8 head = *in++;
         const int shift = head >> 4;
@@ -227,7 +215,31 @@ static __attribute__((noinline)) void adpcm(u32 flags, u32 state_addr) {
         }
         count -= 32;
     }
+    return out;
+}
+
+static __attribute__((noinline)) void adpcm(u32 flags, u32 state_addr) {
+    s16 *st = dram(state_addr);
+    s16 *out = d16(A.out);
+
+    if (flags & F_INIT) {
+        memset(out, 0, 32);
+    } else {
+        memcpy(out, (flags & F_LOOP) ? dram(A.loop) : st, 32);
+    }
+    out = adpcm_frames(d8(A.in), out + 16, A.count, out[14], out[15]);
     memcpy(st, out - 16, 32);
+}
+
+/* A whole wave decoded (dc/src/ultra/aica.c's sample cache): frames of 9 bytes to 16 samples
+   each, from a state of zero, with the wave's codebook (order 2, as the microcode's) */
+void dc_adpcm_decode(const s16 *book, s32 entries, const u8 *in, s16 *out, s32 frames) {
+    if (entries > (s32) (sizeof(A.book) / sizeof(A.book[0]))) {
+        entries = sizeof(A.book) / sizeof(A.book[0]);
+    }
+    memcpy(A.book, book, entries * sizeof(s16));
+    sBookGen++;
+    adpcm_frames(in, out, frames * 32, 0, 0);
 }
 
 /* The resampler: output samples at pitch (1.15) steps through the input, after the 4 input
