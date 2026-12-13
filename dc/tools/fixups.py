@@ -1081,6 +1081,63 @@ def lightfixture_room_replay(text, path):
                     path)
 
 
+# The graphics task is started as soon as the game sends it. The N64's scheduler takes new
+# tasks from its command queue only at a retrace: with the RSP and RDP beside the CPU, the
+# wait cost nothing. Here the display list is interpreted on the CPU (dc_gfx.c), and a frame
+# whose game logic and display list together passed two retraces sent its task after the
+# second one and waited idle for the third: 20 fps, a quarter to a third of the CPU unused.
+# DC_TASK_MSG asks the scheduler's thread to take the task at once (its retrace handler's
+# middle part: no frame count, pad poll or retrace message)
+DC_TASK_MSG = "670"
+
+
+@fix("src/sched.c")
+def sched_task_now(text, path):
+    text = sub_once(text, "void __scMain(void *arg);\n",
+                    "void __scMain(void *arg);\nstatic void dc_sc_task_now(OSSched *sc);\n", path)
+    text = sub_once(text, "            case RDP_DONE_MSG:\n                __scHandleRDP(sc);\n                break;\n",
+                    "            case RDP_DONE_MSG:\n                __scHandleRDP(sc);\n                break;\n\n"
+                    f"            case {DC_TASK_MSG}: /* dc */\n                dc_sc_task_now(sc);\n"
+                    "                break;\n", path)
+    return sub_once(text, "void __scHandleRetrace(OSSched *sc) {",
+                    "static void dc_sc_task_now(OSSched *sc) { /* dc */\n"
+                    "    OSScTask *t = 0, *sp = 0, *dp = 0;\n"
+                    "    s32 state;\n"
+                    "    while (osRecvMesg(&sc->cmdQ, (OSMesg *) &t, OS_MESG_NOBLOCK) != -1) {\n"
+                    "        __scAppendList(sc, t);\n"
+                    "    }\n"
+                    "    if (sc->doAudio && sc->curRSPTask) {\n"
+                    "        return;\n"
+                    "    }\n"
+                    "    state = ((sc->curRSPTask == 0) << 1) | (sc->curRDPTask == 0);\n"
+                    "    if (__scSchedule(sc, &sp, &dp, state) != state) {\n"
+                    "        __scExec(sc, sp, dp);\n"
+                    "    }\n"
+                    "}\n\n"
+                    "void __scHandleRetrace(OSSched *sc) {", path)
+
+
+@fix("src/game/rsp.c")
+def rsp_task_now(text, path):
+    line = "    osSendMesg(sched_cmdQ, (OSMesg)sctask, OS_MESG_BLOCK);\n"
+    return sub_once(text, line, line + f"    osSendMesg(&os_scheduler.interruptQ, (OSMesg) {DC_TASK_MSG}, OS_MESG_NOBLOCK); /* dc */\n",
+                    path)
+
+
+# A frame lasts two retraces at least (30 fps): the game's own limit is one (60 fps), and its
+# frame rate went from 60 to 30 and back with what was in view, the motion uneven. Its logic
+# steps by the retraces counted (updateFrameCounters), always two now. DC_FRAME_TICKS=1 in the
+# game's flags puts the N64's limit back. The test is against half a retrace less than the
+# frames' length, as the game's own (a frame started a little late still counts as two)
+@fix("src/boss.c")
+def boss_frame_limit(text, path):
+    old = "                    if (mainTickElapsed < MAIN_LOOP_TICK_INTERVAL)\n"
+    return sub_once(text, old,
+                    "#ifndef DC_FRAME_TICKS\n#define DC_FRAME_TICKS 2\n#endif\n"
+                    "                    if (mainTickElapsed < (DC_FRAME_TICKS == 1 ? MAIN_LOOP_TICK_INTERVAL : "
+                    "DC_FRAME_TICKS * CYCLES_PER_FRAME - INTERVAL_INTER_MATH)) /* dc */\n", path)
+
+
 def main():
     root = sys.argv[1]
     for path, fn in FIXES:

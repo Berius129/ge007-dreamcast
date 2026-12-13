@@ -44,6 +44,7 @@ typedef struct {
 } DcTex;
 
 void dc_tex_new_frame(void);
+int dc_tex_frees_pending(void);
 void dc_tex_note_swapped(const void *p, u32 bytes);
 void dc_tex_note_be(const void *p, u32 bytes);
 void dc_tex_forget(const void *p, u32 bytes);

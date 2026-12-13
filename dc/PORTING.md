@@ -696,7 +696,8 @@ Intro sequence and stability:
 ### Frame rate
 
 Every 120 frames the log reports the frame period and its parts (`gfx time`: the display
-list's interpretation, the wait for the PowerVR, the lists' submission). Built with
+list's interpretation, the sending thread's wait and its submission: "A steady 30 fps"
+below). Built with
 `DC_CFLAGS=-DDC_PERF_DETAIL=1`, it also splits the display list (texture lookups, colours,
 emission, vertices, raw RDP triangles, rectangles: the timers themselves cost a few ms).
 The screen's top left corner shows the frames a second over the last half second
@@ -786,6 +787,36 @@ it.
   replayed list too, from the same state, and logs any vertex that differs.
 - **Result** (Dam, Flycast): the frozen benchmark frame 19.4 → 15.4 ms, gameplay 21-23 →
   28 fps.
+
+**A steady 30 fps.** With Bond walking around Dam, the frame rate swung between 60 and 20
+(10-55 ms frames) and the CPU was idle a quarter to a third of the time. Three changes:
+
+- **The graphics task starts at once** (`fixups.py`: `sched_task_now`, `rsp_task_now`). The
+  game's scheduler (`sched.c`) takes new tasks only at a retrace; on the N64 the RSP and RDP
+  ran beside the CPU and the wait cost nothing. Here the display list is interpreted on the
+  CPU, so a frame whose logic and display list passed two retraces sent its task after the
+  second and sat idle until the third: 20 fps. `rspGfxTaskStart` now also sends the
+  scheduler a message of the port's own (670), on which it takes the task as its retrace
+  handler would, without counting a frame, polling the pads or sending retrace messages.
+- **Frames last two retraces** (`boss_frame_limit`): the main loop's limit is two retraces
+  instead of one (`DC_FRAME_TICKS` in the game's flags; the test is against half a retrace
+  less, as the game's own, so a frame started a little late still counts two). The logic
+  steps by the retraces counted (`updateFrameCounters`), always two now.
+- **An even pace** (`send_thread` in `dc_gfx.c`). Each scene was sent as soon as its display
+  list was interpreted, and the PowerVR flips it in at the retrace after it is drawn. With
+  frames ending either side of a retrace, a fifth to a third of the scenes were shown for
+  one retrace and the next for three, which looks worse than a lower rate. Now a thread of
+  its own sends them: once the last one has been flipped in and shown for
+  `DC_FRAME_VBLANKS` - 1 retraces, and at a retrace's start, so it is drawn before the next.
+  A vblank handler counts the flips (KOS's `frame_count`); it wakes the thread with
+  `genwait_wake_all` and `thd_schedule(true)` (as `pvr_irq.c` does: without it the thread
+  ran at its 20 ms timeout, mostly too late). Two sets of lists: the next frame's are made
+  while the last ones wait. Waiting on the scheduler's thread instead held up the game's
+  retrace messages and its next task, and a third of the frames came out late.
+  - Textures about to be freed (`dc_tex_frees_pending`: a cache flush, stale entries) wait
+    for the last scene to be sent and flipped in, as it may still read them.
+- **Result** (Dam, walking, Flycast): 99% of the frames shown for two retraces (2,319 of
+  2,341; before, 20-60 fps). Menus are at 30 too.
 
 **Benchmark.** `DC_CFLAGS="-DDC_AUTOPAD=11 -DDC_BENCH"` freezes Dam's frame 45 s into the
 mission and walks its display list 30 times with interrupts off: first with the rooms

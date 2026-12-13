@@ -319,6 +319,18 @@ static u32 pvr_format(const DcTexKey *k) {
     return PVR_TXRFMT_ARGB4444;
 }
 
+/* Whether dc_tex_new_frame will free VRAM (a flush, or stale entries) */
+int dc_tex_frees_pending(void) {
+    int j;
+
+    for (j = 0; j < sCount && !sFlush; j++) {
+        if (sStale[j]) {
+            return 1;
+        }
+    }
+    return sFlush;
+}
+
 void dc_tex_new_frame(void) {
     int j;
 

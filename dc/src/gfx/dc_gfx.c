@@ -24,6 +24,10 @@
 #include "../ultra/dc_ultra.h"
 #include <dc/pvr.h>
 #include "dc_tex.h"
+#include <dc/vblank.h>
+#include <kos/genwait.h>
+#include <kos/thread.h>
+#include <kos/sem.h>
 #include <math.h>
 #include <malloc.h>
 #include <arch/timer.h>
@@ -3698,6 +3702,94 @@ static void frame_begin(void) {
     sClipGen++;
 }
 
+/* The retraces each frame is shown for at least: 2, 30 fps (with the game's own limit in
+   boss.c, fixups.py's boss_frame_limit) */
+#ifndef DC_FRAME_VBLANKS
+#define DC_FRAME_VBLANKS 2
+#endif
+
+/* The retraces counted, the flips (a new scene shown) and the retrace of the last, by a
+   vblank handler after KallistiOS's own (which flips) */
+static volatile size_t sVbl, sFlips, sFlipVbl;
+static volatile uint64_t sVblUs; /* the last retrace's time */
+
+static void frame_vblank(uint32_t code, void *data) {
+    static size_t lastFc;
+    pvr_stats_t st;
+
+    (void) code;
+    (void) data;
+    pvr_get_stats(&st);
+    sVblUs = timer_us_gettime64();
+    sVbl = st.vbl_count;
+    if (st.frame_count != lastFc) {
+        lastFc = st.frame_count;
+        sFlips++;
+        sFlipVbl = st.vbl_count;
+    }
+    genwait_wake_all((const void *) &sVbl);
+    thd_schedule(true); /* the woken thread runs on the interrupt's return, as pvr_irq.c does */
+}
+
+/* The lists are sent to the PowerVR by a thread of their own (send_thread), at an even pace:
+   a scene once the last one has been on screen for DC_FRAME_VBLANKS - 1 retraces, at a
+   retrace's start, drawn in time to be flipped in at the next one, so each is shown that many
+   retraces (the game's frames are as long: boss.c's limit, fixups.py). Sent as soon as it
+   was ready, a frame whose logic and display list ended either side of a retrace was shown
+   for one and the next for three; sent later in a retrace, its drawing could end past the
+   next one, a retrace late. Waiting on the scheduler's thread (dc_gfx_run_task's) held up
+   the game's retrace messages and its next task. Two sets of lists: the next frame's are
+   made while the last ones wait */
+static Blk *sSets[2][L_COUNT];
+static int sSendCount[2][L_COUNT];
+static int sSet; /* the set being made */
+static semaphore_t sSetFree[2], sSendReq;
+static volatile uint64_t sSendWait, sSendTime; /* summed until the timing report takes them */
+static volatile size_t sScenes; /* scenes sent */
+
+static void *send_thread(void *param) {
+    int set = 0, l;
+    size_t sent = 0;
+
+    (void) param;
+    for (;;) {
+        uint64_t t0, t1;
+        size_t v0;
+
+        sem_wait(&sSendReq);
+        t0 = timer_us_gettime64();
+        pvr_wait_ready();
+        v0 = sVbl;
+        if (DC_FRAME_VBLANKS > 1) {
+            /* the last one flipped in, then a retrace's start DC_FRAME_VBLANKS - 1 after it
+               (within 2 ms of it); at most 8 retraces' wait */
+            while (sFlips < sent && sVbl - v0 < 8) {
+                genwait_wait((void *) &sVbl, "frame pace", 20);
+            }
+            while ((sVbl - sFlipVbl < DC_FRAME_VBLANKS - 1 || timer_us_gettime64() - sVblUs > 2000) && sVbl - v0 < 8) {
+                genwait_wait((void *) &sVbl, "frame pace", 20); /* woken at the retrace */
+            }
+        }
+        sent = sFlips + 1;
+        t1 = timer_us_gettime64();
+        pvr_scene_begin();
+        for (l = 0; l < L_COUNT; l++) {
+            pvr_list_begin(sListIds[l]);
+            if (sSendCount[set][l] != 0) {
+                pvr_prim(sSets[set][l], sSendCount[set][l] * 32); /* the whole list in one store-queue copy */
+            }
+            pvr_list_finish();
+        }
+        pvr_scene_finish();
+        sScenes++;
+        sSendWait += t1 - t0;
+        sSendTime += timer_us_gettime64() - t1;
+        sem_signal(&sSetFree[set]);
+        set ^= 1;
+    }
+    return NULL;
+}
+
 /* The frame rate counter: the frames a second over the last half second, in the screen's top
    left corner over everything (translucent list, in front of any depth the scene and the
    overlays use), in a 3x5 pixel font drawn as untextured rectangles. DC_FPS=0 removes it */
@@ -3807,12 +3899,13 @@ static void fps_overlay(uint64_t now) {
 void dc_gfx_run_task(OSTask *task) {
     static u32 frame;
     /* Timing (microseconds, summed over the frames between two reports): the time from one
-       frame's start to the next's (the frame period), the display list's interpretation, the
-       wait for the PowerVR to finish the previous scene, the lists' submission */
+       frame's start to the next's (the frame period), the display list's interpretation (with
+       the wait for a free set of lists), the sending thread's wait (the PowerVR, the pace)
+       and its submission */
     static uint64_t tPrev, sumPeriod, sumWalk, sumWait, sumSubmit;
     static u32 nTimed;
     const uint64_t t0 = timer_us_gettime64();
-    uint64_t t1, t2, t3;
+    uint64_t t1;
     const u32 *dl = resolve((u32) task->t.data_ptr);
     int l;
 
@@ -3835,10 +3928,39 @@ void dc_gfx_run_task(OSTask *task) {
 
             pvr_set_zclip(0.0f);
         }
+        vblank_handler_add(frame_vblank, NULL);
         for (l = 0; l < L_COUNT; l++) {
-            sBlocks[l] = memalign(32, sListCaps[l] * sizeof(Blk));
+            sSets[0][l] = memalign(32, sListCaps[l] * sizeof(Blk));
+            sSets[1][l] = memalign(32, sListCaps[l] * sizeof(Blk));
+        }
+        sem_init(&sSetFree[0], 1);
+        sem_init(&sSetFree[1], 1);
+        sem_init(&sSendReq, 0);
+        {
+            kthread_attr_t attr;
+
+            memset(&attr, 0, sizeof(attr));
+            attr.prio = PRIO_DEFAULT - 1; /* above every game thread (thread.c's kos_prio) */
+            attr.label = "pvr send";
+            thd_create_ex(&attr, send_thread, NULL);
         }
         sInited = 1;
+    }
+    /* this frame's set of lists, once the sending thread is done with it */
+    sem_wait(&sSetFree[sSet]);
+    if (dc_tex_frees_pending()) {
+        /* textures about to be freed (their VRAM given to others): the last scene sent and
+           drawn first (flipped in), as it may still use them */
+        const size_t v0 = sVbl;
+
+        sem_wait(&sSetFree[sSet ^ 1]);
+        sem_signal(&sSetFree[sSet ^ 1]);
+        while (sFlips < sScenes && sVbl - v0 < 8) {
+            genwait_wait((void *) &sVbl, "texture free", 20);
+        }
+    }
+    for (l = 0; l < L_COUNT; l++) {
+        sBlocks[l] = sSets[sSet][l];
     }
     frame_begin();
 #ifdef DC_BENCH
@@ -3979,23 +4101,18 @@ void dc_gfx_run_task(OSTask *task) {
 #endif
     t1 = timer_us_gettime64();
 
-    pvr_wait_ready();
-    t2 = timer_us_gettime64();
-    pvr_scene_begin();
+    /* the lists to the sending thread; this set's buffers are kept until they are sent */
     for (l = 0; l < L_COUNT; l++) {
-        pvr_list_begin(sListIds[l]);
-        if (sBlockCount[l] != 0) {
-            pvr_prim(sBlocks[l], sBlockCount[l] * 32); /* the whole list in one store-queue copy */
-        }
-        pvr_list_finish();
+        sSendCount[sSet][l] = sBlockCount[l];
     }
-    pvr_scene_finish();
-    t3 = timer_us_gettime64();
+    sem_signal(&sSendReq);
+    sSet ^= 1;
     if (tPrev != 0) {
         sumPeriod += t0 - tPrev;
         sumWalk += t1 - t0;
-        sumWait += t2 - t1;
-        sumSubmit += t3 - t2;
+        sumWait += sSendWait; /* the sending thread's, since the last frame */
+        sumSubmit += sSendTime;
+        sSendWait = sSendTime = 0;
         nTimed++;
     }
     tPrev = t0;
@@ -4007,7 +4124,7 @@ void dc_gfx_run_task(OSTask *task) {
 
     frame++;
     if (frame % 120 == 0 && nTimed != 0) {
-        dc_log("gfx time: %u.%u ms a frame (%u.%u fps): display list %u.%u ms, PowerVR wait %u.%u ms, "
+        dc_log("gfx time: %u.%u ms a frame (%u.%u fps): display list %u.%u ms, send wait %u.%u ms, "
                "submission %u.%u ms\n",
                (unsigned int) (sumPeriod / nTimed / 1000), (unsigned int) (sumPeriod / nTimed / 100 % 10),
                (unsigned int) (nTimed * 1000000ull / sumPeriod), (unsigned int) (nTimed * 10000000ull / sumPeriod % 10),
